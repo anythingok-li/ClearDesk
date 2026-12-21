@@ -2,8 +2,6 @@
 
 轻量级原生 Rust 桌面整理与悬浮 Dock 工具，基于 Win32、Direct2D 与 DirectComposition 构建（面向 Windows 10 / 11）。
 
-> 注：本项目是本地桌面格子与悬浮 Dock 工具，与远程桌面开源项目 [rustdesk/rustdesk](https://github.com/rustdesk/rustdesk) 无关。`Cargo.toml` 中暂保留 `name = "rust-desk"` 以兼容既有配置/自启检测逻辑，编译产物为 `ClearDesk.exe`。
-
 ## 下载与使用
 
 普通用户无需安装 Rust 环境，前往 [GitHub Releases](https://github.com/anythingok-li/ClearDesk/releases/latest) 下载最新版本的任一发布包即可：
