@@ -1,6 +1,6 @@
 [package]
 name = "rust-desk"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "ClearDesk (澄格) — Lightweight native Rust desktop boxes & glass dock for Windows 11"
 

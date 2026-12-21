@@ -2,40 +2,46 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreatePen, CreateSolidBrush, GetStockObject, RoundRect, SelectObject, SetBkColor,
-    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, NULL_BRUSH, OUT_DEFAULT_PRECIS,
-    PS_SOLID,
+    CreateFontW, CreatePen, CreateSolidBrush, GetStockObject, PtInRect, RoundRect, SelectObject,
+    SetBkColor, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, NULL_BRUSH,
+    OUT_DEFAULT_PRECIS, PS_SOLID,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN,
+    EnableWindow, GetAsyncKeyState, GetFocus, GetKeyState, SetActiveWindow, SetFocus, VK_CONTROL,
+    VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
-    GetForegroundWindow, GetMessageW, IsDialogMessageW, PostQuitMessage, SendMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, ASFW_ANY, BS_DEFPUSHBUTTON,
-    BS_PUSHBUTTON, ES_AUTOHSCROLL, ES_CENTER, HMENU, HWND_TOPMOST, IDOK, MSG, SWP_NOSIZE, SW_SHOW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_PAINT, WM_SETFONT, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetAncestor,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect,
+    GetWindowThreadProcessId, IsDialogMessageW, IsWindow, KillTimer, PostQuitMessage, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WindowFromPoint,
+    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, ES_AUTOHSCROLL, ES_CENTER, GA_ROOT, HMENU, HWND_TOPMOST, IDOK,
+    MSG, SWP_NOMOVE, SWP_NOSIZE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_TIMER, WS_CAPTION, WS_CHILD,
+    WS_EX_DLGMODALFRAME, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
+use crate::app_msg::TIMER_INLINE_EDIT_WATCH;
+
 use crate::win32::{
-    get_window_class, get_window_dpi, get_window_title, primary_monitor_and_dock_bottom, scale_i32,
-    to_wide,
+    get_window_class, get_window_dpi, get_window_title, is_desktop_foreground,
+    primary_monitor_and_dock_bottom, scale_i32, to_wide,
 };
 use crate::win32_raii::{catch_wndproc, register_window_class, OwnedGdiObj, OwnedHwnd};
 
@@ -491,8 +497,52 @@ struct InlineEditState {
     pen_w: i32,
     corner_px: i32,
     activated_once: bool,
+    prev_mouse_down: bool,
     result: Option<String>,
     done: bool,
+}
+
+fn read_any_mouse_button_state() -> (bool, bool) {
+    unsafe {
+        let l = GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16;
+        let r = GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16;
+        let m = GetAsyncKeyState(VK_MBUTTON.0 as i32) as u16;
+        let down_now = (l | r | m) & 0x8000 != 0;
+        let pressed_since = (l | r | m) & 0x0001 != 0;
+        (down_now, pressed_since)
+    }
+}
+
+fn is_inline_edit_menu_or_helper(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    get_window_class(hwnd) == "#32768" || is_input_helper_window(hwnd)
+}
+
+fn should_commit_on_outside_click(
+    prev_down: bool,
+    down_now: bool,
+    pressed_since_last: bool,
+    cursor_inside_host: bool,
+    is_own_window: bool,
+    ime_composing: bool,
+    is_helper_or_menu: bool,
+) -> bool {
+    let fresh_click = (down_now && !prev_down) || (!prev_down && pressed_since_last);
+    fresh_click && !cursor_inside_host && !is_own_window && !ime_composing && !is_helper_or_menu
+}
+
+fn commit_inline_edit(edit_hwnd: HWND) {
+    let text = get_window_title(edit_hwnd).trim().to_string();
+    INLINE_EDIT_STATE.with(|s| {
+        if let Ok(mut g) = s.try_borrow_mut() {
+            if let Some(st) = g.as_mut() {
+                st.result = Some(text);
+                st.done = true;
+            }
+        }
+    });
 }
 
 thread_local! {
@@ -509,6 +559,78 @@ pub fn inline_rename_selection_utf16_end(file_name: &str, is_dir: bool) -> isize
         }
     }
     -1
+}
+
+/// 仅在前台为空、属于本进程或为桌面（Progman/WorkerW）时才允许用 AttachThreadInput
+/// 临时同步输入队列来激活内联重命名框，避免打断其他正在使用的应用窗口。
+fn should_attach_for_inline_edit(fg_is_null: bool, fg_is_self: bool, fg_is_desktop: bool) -> bool {
+    fg_is_null || fg_is_self || fg_is_desktop
+}
+
+struct AttachThreadInputGuard {
+    cur_tid: u32,
+    target_tid: u32,
+}
+
+impl AttachThreadInputGuard {
+    unsafe fn attach(target_tid: u32) -> Option<Self> {
+        let cur_tid = GetCurrentThreadId();
+        if target_tid == 0 || target_tid == cur_tid {
+            return None;
+        }
+        if AttachThreadInput(cur_tid, target_tid, true).as_bool() {
+            Some(Self { cur_tid, target_tid })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for AttachThreadInputGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = AttachThreadInput(self.cur_tid, self.target_tid, false);
+        }
+    }
+}
+
+/// 显示内联重命名浮层并确保真实键盘焦点落到子 EDIT 控件上：
+/// 从桌面右键新建时前台属于 explorer.exe（Progman/WorkerW），单独调用 SetForegroundWindow
+/// 会被 Windows 前台锁静默拒绝；此处先走常规激活，未获前台且处于安全条件时临时
+/// AttachThreadInput 同步桌面线程输入队列完成激活并立即解绑。
+unsafe fn activate_inline_edit(host: HWND, edit: HWND) -> bool {
+    let _ = ShowWindow(host, SW_SHOW);
+    let _ = BringWindowToTop(host);
+    let _ = SetForegroundWindow(host);
+
+    if GetForegroundWindow() != host {
+        let fg = GetForegroundWindow();
+        let mut fg_pid = 0u32;
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, Some(&mut fg_pid))
+        } else {
+            0
+        };
+        let allow_attach = should_attach_for_inline_edit(
+            fg.0.is_null(),
+            fg_pid == std::process::id(),
+            is_desktop_foreground(),
+        );
+        if allow_attach {
+            let _attach_guard = AttachThreadInputGuard::attach(fg_tid);
+            let _ = SetWindowPos(host, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            let _ = BringWindowToTop(host);
+            let _ = SetForegroundWindow(host);
+            let _ = SetActiveWindow(host);
+            let _ = SetFocus(edit);
+        }
+    }
+
+    if GetForegroundWindow() == host && GetFocus() != edit {
+        let _ = SetActiveWindow(host);
+        let _ = SetFocus(edit);
+    }
+    GetFocus() == edit
 }
 
 pub fn run_inline_text_edit(
@@ -616,6 +738,9 @@ pub fn run_inline_text_edit(
         let pen_guard = OwnedGdiObj(CreatePen(PS_SOLID, pen_w, ACCENT_BORDER).into());
         let corner_px = scale_i32(8, dpi);
 
+        // 先读取并消费历史按下位，避免把唤起前点击误判为框外点击
+        let (initial_mouse_down, _) = read_any_mouse_button_state();
+
         INLINE_EDIT_STATE.with(|s| {
             *s.borrow_mut() = Some(InlineEditState {
                 edit_hwnd: edit,
@@ -624,15 +749,15 @@ pub fn run_inline_text_edit(
                 pen_w,
                 corner_px,
                 activated_once: false,
+                prev_mouse_down: initial_mouse_down,
                 result: None,
                 done: false,
             });
         });
 
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let _ = ShowWindow(host, SW_SHOW);
-        let _ = SetForegroundWindow(host);
-        let _ = SetFocus(edit);
+        let _ = activate_inline_edit(host, edit);
+        SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(select_utf16_end));
+        let _ = SetTimer(host, TIMER_INLINE_EDIT_WATCH, 40, None);
 
         let mut msg = MSG::default();
         loop {
@@ -662,15 +787,7 @@ pub fn run_inline_text_edit(
                                 .and_then(|g| g.as_ref().map(|st| st.edit_hwnd))
                         });
                         if let Some(eh) = edit_opt {
-                            let text = get_window_title(eh).trim().to_string();
-                            INLINE_EDIT_STATE.with(|s| {
-                                if let Ok(mut g) = s.try_borrow_mut() {
-                                    if let Some(st) = g.as_mut() {
-                                        st.result = Some(text);
-                                        st.done = true;
-                                    }
-                                }
-                            });
+                            commit_inline_edit(eh);
                         }
                         continue;
                     } else if msg.wParam.0 == VK_ESCAPE.0 as usize {
@@ -690,6 +807,7 @@ pub fn run_inline_text_edit(
             DispatchMessageW(&msg);
         }
 
+        let _ = KillTimer(host, TIMER_INLINE_EDIT_WATCH);
         INLINE_EDIT_STATE.with(|s| s.borrow_mut().take().and_then(|st| st.result))
     }
 }
@@ -762,16 +880,91 @@ unsafe extern "system" fn inline_edit_host_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_SETFOCUS => {
+            let edit_opt = INLINE_EDIT_STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().filter(|st| !st.done).map(|st| st.edit_hwnd))
+            });
+            if let Some(eh) = edit_opt {
+                if !eh.0.is_null() && IsWindow(eh).as_bool() {
+                    let _ = SetFocus(eh);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_INLINE_EDIT_WATCH {
+                let (down_now, pressed_since) = read_any_mouse_button_state();
+                let snapshot = INLINE_EDIT_STATE.with(|s| {
+                    s.try_borrow_mut().ok().and_then(|mut g| {
+                        let st = g.as_mut()?;
+                        if st.done {
+                            return None;
+                        }
+                        let prev = st.prev_mouse_down;
+                        st.prev_mouse_down = down_now;
+                        Some((st.edit_hwnd, prev))
+                    })
+                });
+                if let Some((eh, prev_down)) = snapshot {
+                    let mut pt = POINT::default();
+                    let mut host_rc = RECT::default();
+                    let inside = if GetCursorPos(&mut pt).is_ok()
+                        && GetWindowRect(hwnd, &mut host_rc).is_ok()
+                    {
+                        PtInRect(&host_rc, pt).as_bool()
+                    } else {
+                        true
+                    };
+                    let hit = WindowFromPoint(pt);
+                    let hit_root = if !hit.0.is_null() {
+                        let r = GetAncestor(hit, GA_ROOT);
+                        if r.0.is_null() { hit } else { r }
+                    } else {
+                        HWND::default()
+                    };
+                    let is_own = hit == hwnd || hit == eh || hit_root == hwnd;
+                    let is_helper_or_menu =
+                        is_inline_edit_menu_or_helper(hit) || is_inline_edit_menu_or_helper(hit_root);
+                    let ime_comp = !eh.0.is_null() && IsWindow(eh).as_bool() && is_ime_composing(eh);
+                    if should_commit_on_outside_click(
+                        prev_down,
+                        down_now,
+                        pressed_since,
+                        inside,
+                        is_own,
+                        ime_comp,
+                        is_helper_or_menu,
+                    ) {
+                        commit_inline_edit(eh);
+                    }
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_ACTIVATE => {
             let state = wparam.0 & 0xFFFF;
             if state != 0 {
-                INLINE_EDIT_STATE.with(|s| {
-                    if let Ok(mut g) = s.try_borrow_mut() {
-                        if let Some(st) = g.as_mut() {
+                let edit_opt = INLINE_EDIT_STATE.with(|s| {
+                    s.try_borrow_mut().ok().and_then(|mut g| {
+                        g.as_mut().map(|st| {
                             st.activated_once = true;
-                        }
+                            if !st.done {
+                                Some(st.edit_hwnd)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                })
+                .flatten();
+                if let Some(eh) = edit_opt {
+                    if !eh.0.is_null() && IsWindow(eh).as_bool() && GetFocus() != eh {
+                        let _ = SetFocus(eh);
                     }
-                });
+                }
             } else {
                 // 失焦前先检测是否切向 IME 候选窗、Win+. 表情面板、Win+V 剪贴板或正处于组字态；若是则免疫不误提交
                 let next_hwnd = HWND(lparam.0 as *mut c_void);
@@ -788,15 +981,7 @@ unsafe extern "system" fn inline_edit_host_proc(
                     {
                         return LRESULT(0);
                     }
-                    let text = get_window_title(eh).trim().to_string();
-                    INLINE_EDIT_STATE.with(|s| {
-                        if let Ok(mut g) = s.try_borrow_mut() {
-                            if let Some(st) = g.as_mut() {
-                                st.result = Some(text);
-                                st.done = true;
-                            }
-                        }
-                    });
+                    commit_inline_edit(eh);
                 }
             }
             LRESULT(0)
@@ -825,5 +1010,124 @@ mod tests {
         assert_eq!(inline_rename_selection_utf16_end("中文.docx", false), 2);
         assert_eq!(inline_rename_selection_utf16_end(".gitignore", false), -1);
         assert_eq!(inline_rename_selection_utf16_end("v1.2", true), -1);
+    }
+
+    #[test]
+    fn should_attach_for_inline_edit_only_targets_null_self_or_desktop() {
+        assert!(should_attach_for_inline_edit(true, false, false));
+        assert!(should_attach_for_inline_edit(false, true, false));
+        assert!(should_attach_for_inline_edit(false, false, true));
+        assert!(!should_attach_for_inline_edit(false, false, false));
+    }
+
+    #[test]
+    fn should_commit_on_outside_click_respects_edge_ime_and_menus() {
+        // 首次点击框外（桌面/其他窗口）：立即提交
+        assert!(should_commit_on_outside_click(false, true, false, false, false, false, false));
+        // 极快轻点（轮询时已松开但 pressed_since_last 为真）：立即提交
+        assert!(should_commit_on_outside_click(false, false, true, false, false, false, false));
+        // 持续按住（例如从框内拖出划选文本）：不误提交
+        assert!(!should_commit_on_outside_click(true, true, true, false, false, false, false));
+        // 点击框内或自身边框：不提交
+        assert!(!should_commit_on_outside_click(false, true, false, true, false, false, false));
+        assert!(!should_commit_on_outside_click(false, true, false, false, true, false, false));
+        // IME 组字态或点在候选窗/右键菜单上：不误提交
+        assert!(!should_commit_on_outside_click(false, true, false, false, false, true, false));
+        assert!(!should_commit_on_outside_click(false, true, false, false, false, false, true));
+    }
+
+    #[test]
+    fn activate_inline_edit_focuses_edit_child_and_forwards_host_focus() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+
+        unsafe {
+            register_window_class(
+                INLINE_EDIT_CLASS,
+                Some(inline_edit_host_proc),
+                Default::default(),
+                true,
+            );
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let owner_cls = to_wide("STATIC");
+            let owner_guard = OwnedHwnd(
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    PCWSTR(owner_cls.as_ptr()),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    -2000,
+                    -2000,
+                    120,
+                    80,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+                .unwrap(),
+            );
+            let host_cls = to_wide(INLINE_EDIT_CLASS);
+            let host_guard = OwnedHwnd(
+                CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                    PCWSTR(host_cls.as_ptr()),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    -2000,
+                    -2000,
+                    160,
+                    32,
+                    owner_guard.get(),
+                    None,
+                    hinst,
+                    None,
+                )
+                .unwrap(),
+            );
+            let edit_cls = to_wide("EDIT");
+            let init = to_wide("New Folder");
+            let edit = CreateWindowExW(
+                Default::default(),
+                PCWSTR(edit_cls.as_ptr()),
+                PCWSTR(init.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                4,
+                4,
+                150,
+                24,
+                host_guard.get(),
+                None,
+                hinst,
+                None,
+            )
+            .unwrap();
+            let bg = OwnedGdiObj(CreateSolidBrush(DARK_DLG_BG).into());
+            let pen = OwnedGdiObj(CreatePen(PS_SOLID, 1, ACCENT_BORDER).into());
+            INLINE_EDIT_STATE.with(|s| {
+                *s.borrow_mut() = Some(InlineEditState {
+                    edit_hwnd: edit,
+                    bg_brush: HBRUSH(bg.raw()),
+                    border_pen: windows::Win32::Graphics::Gdi::HPEN(pen.raw()),
+                    pen_w: 1,
+                    corner_px: 4,
+                    activated_once: false,
+                    prev_mouse_down: false,
+                    result: None,
+                    done: false,
+                });
+            });
+
+            let focused = activate_inline_edit(host_guard.get(), edit);
+            assert!(focused, "activate_inline_edit 后子 EDIT 控件应获得真实键盘焦点");
+            assert_eq!(GetFocus(), edit);
+
+            // 验证点击或激活 host 边框时 WM_SETFOCUS 会把焦点转发回子 EDIT
+            let _ = SetFocus(host_guard.get());
+            assert_eq!(GetFocus(), edit);
+
+            INLINE_EDIT_STATE.with(|s| {
+                let _ = s.borrow_mut().take();
+            });
+        }
     }
 }

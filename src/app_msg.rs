@@ -56,3 +56,4 @@ pub const TIMER_BOX_AUTOSCROLL: usize = 41;
 
 pub const TIMER_CLOCK_TICK: usize = 51;
 pub const TIMER_HEADER_TIP_DELAY: usize = 61;
+pub const TIMER_INLINE_EDIT_WATCH: usize = 71;
