@@ -4,6 +4,21 @@
 
 > 注：本项目是本地桌面格子与悬浮 Dock 工具，与远程桌面开源项目 [rustdesk/rustdesk](https://github.com/rustdesk/rustdesk) 无关。`Cargo.toml` 中暂保留 `name = "rust-desk"` 以兼容既有配置/自启检测逻辑，编译产物为 `ClearDesk.exe`。
 
+## 下载与使用
+
+普通用户无需安装 Rust 环境，前往 [GitHub Releases](https://github.com/anythingok-li/ClearDesk/releases/latest) 下载最新版本的任一发布包即可：
+
+- `ClearDesk.exe`：单文件绿色版，双击直接运行。
+- `ClearDesk-<version>-x86_64-windows.zip`：包含 `ClearDesk.exe`、`README.md` 与 `LICENSE`。
+- `SHA256SUMS.txt`：发布文件 SHA-256 校验值（可选）。
+
+### 兼容性与说明
+
+- **系统要求**：Windows 10 / 11（64 位 `x86-64`）。默认静态链接 MSVC CRT（`+crt-static`），通常无需额外安装 Visual C++ 运行库。
+- **Win10 / Win11 适配**：若系统缺少 `Segoe UI Variable` / `Cascadia Mono` 等字体，会自动回退至 `Segoe UI` / `Consolas` / `Microsoft YaHei UI`；Windows 11 专属的 DWM 圆角与边框颜色属性在 Windows 10 上会自动降级忽略。
+- **未签名提示**：Release 产物未进行代码签名，首次运行时 Windows SmartScreen 可能提示“未知发布者”。请核对来源为本仓库 Releases 页及 `SHA256SUMS.txt` 后再选择“更多信息 → 仍要运行”。
+- **卸载与清理**：默认配置位于 `%APPDATA%\ClearDesk`（便携模式下沿用可执行文件同级目录）。如开启了开机自启，请先在系统托盘右键菜单中关闭，再删除 `ClearDesk.exe` 与配置目录。
+
 ## 主要功能
 
 - **桌面格子（Desktop Boxes）**
