@@ -1,0 +1,15 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Local config backups / runtime logs
+*.bak
+*.log
+
+# IDE / OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
