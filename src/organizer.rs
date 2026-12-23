@@ -197,6 +197,9 @@ pub fn prune_missing_desktop_group_items_with_grace(
     let mut still_seen_missing = HashSet::new();
 
     let mut check_keep = |target: &str| -> bool {
+        if crate::config::is_recycle_bin_target(target) {
+            return true;
+        }
         let norm = normalize_path(target);
         if path_entry_exists_or_volume_offline(target) {
             missing_since.remove(&norm);
@@ -1010,5 +1013,18 @@ mod tests {
         assert!(cfg.boxes[0].items.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_missing_never_removes_recycle_bin_icon() {
+        let mut cfg = AppConfig::default();
+        cfg.free_icons.push(crate::config::FreeIconConfig {
+            id: crate::config::RECYCLE_BIN_ICON_ID.to_string(),
+            target: crate::config::RECYCLE_BIN_TARGET.to_string(),
+            x: 16,
+            y: 800,
+        });
+        assert!(!prune_missing_desktop_group_items(&mut cfg));
+        assert_eq!(cfg.free_icons.len(), 1);
     }
 }

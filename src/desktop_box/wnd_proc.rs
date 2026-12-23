@@ -418,6 +418,22 @@ pub unsafe extern "system" fn box_wnd_proc(
             .flatten();
 
             if let Some((box_id, box_mode, sel, all_items, all_paths, target_dir)) = ctx {
+                let is_single_rb = all_items.len() == 1
+                    && crate::config::is_recycle_bin_target(&all_items[0].1);
+                if is_single_rb {
+                    if !ctrl && !shift && vk == VK_RETURN.0 {
+                        shell_open(&all_items[0].1, "");
+                    }
+                    return LRESULT(0);
+                }
+                let all_items: Vec<(Option<String>, String)> = all_items
+                    .into_iter()
+                    .filter(|(_, p)| !crate::config::is_recycle_bin_target(p))
+                    .collect();
+                let all_paths: Vec<String> = all_paths
+                    .into_iter()
+                    .filter(|p| !crate::config::is_recycle_bin_target(p))
+                    .collect();
                 match (ctrl, shift, vk) {
                     (true, true, 0x43) => {
                         if !all_paths.is_empty() {
@@ -571,8 +587,15 @@ pub unsafe extern "system" fn box_wnd_proc(
                             && cur.y >= dr.top
                             && cur.y <= dr.bottom
                         {
-                            let paths = items.into_iter().map(|(_, p)| p).collect();
-                            return Some(CrossDropTarget::Dock { paths });
+                            let paths: Vec<String> = items
+                                .into_iter()
+                                .map(|(_, p)| p)
+                                .filter(|p| !crate::config::is_recycle_bin_target(p))
+                                .collect();
+                            if !paths.is_empty() {
+                                return Some(CrossDropTarget::Dock { paths });
+                            }
+                            return Some(CrossDropTarget::None);
                         }
                     }
 
@@ -580,7 +603,9 @@ pub unsafe extern "system" fn box_wnd_proc(
                     if is_point_over_desktop_wallpaper_ignoring(cur, &ignore) {
                         let wp_items: Vec<(Option<String>, String)> = items
                             .into_iter()
-                            .filter(|(_, p)| Path::new(p).exists())
+                            .filter(|(_, p)| {
+                                crate::config::is_recycle_bin_target(p) || Path::new(p).exists()
+                            })
                             .map(|(sid, p)| ((!sid.is_empty()).then_some(sid), p))
                             .collect();
                         if !wp_items.is_empty() {

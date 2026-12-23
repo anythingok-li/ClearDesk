@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
-use crate::config::{BoxMode, FreeIconConfig};
+use crate::config::{is_recycle_bin_target, BoxMode, FreeIconConfig};
 use crate::d2d::{GpuContext, Rgba, WindowSurface};
 use crate::desktop_box::{handle_drop_into_box_at, rename_disk_entry_inline, BoxEntry};
 use crate::guide::{snap_free_icon_and_guides, GuideLine};
@@ -35,9 +35,10 @@ use crate::ui::menu::PopupMenuBuilder;
 use crate::ui::overlay::LazyOverlayWindow;
 use crate::util::{display_name_for_entry, file_type_label, normalize_path};
 use crate::win32::{
-    configure_transparent_window, get_window_dpi, is_point_over_desktop_wallpaper_ignoring,
-    open_in_explorer_select, place_window_at_z_anchor, place_window_in_desktop_layer_rect,
-    primary_monitor_and_dock_bottom, scale_f32, scale_i32, shell_open, shell_open_as_admin,
+    configure_transparent_window, empty_recycle_bin, get_window_dpi,
+    is_point_over_desktop_wallpaper_ignoring, open_in_explorer_select, place_window_at_z_anchor,
+    place_window_in_desktop_layer_rect, primary_monitor_and_dock_bottom,
+    query_recycle_bin_item_count, scale_f32, scale_i32, shell_open, shell_open_as_admin,
     sink_window_to_bottom, start_system_file_drag_many_ignoring, supports_run_as_admin, to_wide,
     unscale_i32,
 };
@@ -437,8 +438,19 @@ impl FreeDesktopIconWindow {
     }
 
     fn display_name_for(target: &str) -> String {
+        if is_recycle_bin_target(target) {
+            return "回收站".to_string();
+        }
         let p = Path::new(target);
         display_name_for_entry(p, p.is_dir(), target)
+    }
+
+    pub fn is_recycle_bin(&self) -> bool {
+        is_recycle_bin_target(&self.target)
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
     }
 
     fn compute_rect(dip_x: i32, dip_y: i32, dpi: f32) -> (i32, i32, i32, i32) {
@@ -1019,21 +1031,23 @@ impl FreeDesktopIconWindow {
             }
         }
 
-        if let Some(dr) = dock_rect {
-            if cur.x >= dr.left && cur.x <= dr.right && cur.y >= dr.top && cur.y <= dr.bottom {
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        HWND_BOTTOM,
-                        start_win_x,
-                        start_win_y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                    );
+        if !self.is_recycle_bin() {
+            if let Some(dr) = dock_rect {
+                if cur.x >= dr.left && cur.x <= dr.right && cur.y >= dr.top && cur.y <= dr.bottom {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            HWND_BOTTOM,
+                            start_win_x,
+                            start_win_y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                        );
+                    }
+                    self.render(gpu);
+                    return FreeIconDropOutcome::PinnedToDock;
                 }
-                self.render(gpu);
-                return FreeIconDropOutcome::PinnedToDock;
             }
         }
 
@@ -1089,6 +1103,36 @@ fn run_free_icon_context_menu(hwnd: HWND, snap: FreeIconMenuSnapshot) {
     let Some(mut menu) = PopupMenuBuilder::new() else {
         return;
     };
+
+    if is_recycle_bin_target(&snap.entry.target) {
+        const CMD_RB_OPEN: usize = 920;
+        const CMD_RB_EMPTY: usize = 921;
+        const CMD_RB_HIDE: usize = 922;
+
+        let item_count = query_recycle_bin_item_count();
+        let empty_label = if item_count > 0 {
+            format!("清空回收站（{} 项）…", item_count)
+        } else {
+            "清空回收站".to_string()
+        };
+        menu.default_item(CMD_RB_OPEN, "打开回收站")
+            .item_enabled(CMD_RB_EMPTY, &empty_label, item_count > 0)
+            .separator()
+            .item(CMD_RB_HIDE, "隐藏回收站图标");
+
+        match menu.track(hwnd, pt, false) {
+            CMD_RB_OPEN => shell_open(&snap.entry.target, ""),
+            CMD_RB_EMPTY => {
+                let _ = empty_recycle_bin(hwnd);
+                crate::with_app_mut(|app| app.refresh_recycle_bin_icon());
+            }
+            CMD_RB_HIDE => {
+                crate::with_app_mut(|app| app.set_recycle_bin_visible(false));
+            }
+            _ => {}
+        }
+        return;
+    }
 
     const CMD_OPEN: usize = 900;
     const CMD_RUNAS: usize = 901;
@@ -1256,7 +1300,7 @@ fn run_free_icon_context_menu(hwnd: HWND, snap: FreeIconMenuSnapshot) {
                 let shortcut_ids = crate::shortcut_box_ids_snapshot();
                 crate::execute_delete_selected_items(hwnd, snap.batch_items, &shortcut_ids);
             } else if recycle_file(hwnd, &snap.entry.target) {
-                crate::with_app_mut(|app| app.refresh_all_boxes());
+                crate::with_app_mut(|app| app.refresh_all_boxes_after_delete());
             }
         }
         _ => {}
@@ -1367,8 +1411,7 @@ unsafe extern "system" fn free_icon_wnd_proc(
             if let Some((paths, ignore)) = ext_drag {
                 let _ = start_system_file_drag_many_ignoring(&paths, &ignore);
                 crate::with_app_mut(|app| {
-                    crate::organizer::prune_missing_desktop_group_items(&mut app.config);
-                    app.refresh_all_boxes();
+                    app.refresh_all_boxes_after_delete();
                 });
             }
             LRESULT(0)
@@ -1515,7 +1558,11 @@ unsafe extern "system" fn free_icon_wnd_proc(
                         None
                     }
                     FreeIconDropOutcome::DroppedIntoBox { box_hwnd, drop_pt } => {
-                        let mut all_items = app.collect_all_selected_items();
+                        let mut all_items = if app.free_icons[idx].is_recycle_bin() {
+                            vec![(None, app.free_icons[idx].to_box_entry())]
+                        } else {
+                            app.collect_all_selected_items()
+                        };
                         if all_items.is_empty() {
                             all_items.push((None, app.free_icons[idx].to_box_entry()));
                         }
@@ -1617,11 +1664,14 @@ unsafe extern "system" fn free_icon_wnd_proc(
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             let key_ctx = crate::with_app_mut(|app| {
-                let entry = app
+                let (is_rb, entry) = app
                     .free_icons
                     .iter()
                     .find(|f| f.hwnd == hwnd)
-                    .map(|f| f.to_box_entry())?;
+                    .map(|f| (f.is_recycle_bin(), f.to_box_entry()))?;
+                if is_rb {
+                    return Some((true, entry, Vec::new(), Vec::new()));
+                }
                 let mut all_items: Vec<(Option<String>, String)> = app
                     .collect_all_selected_items()
                     .into_iter()
@@ -1631,10 +1681,16 @@ unsafe extern "system" fn free_icon_wnd_proc(
                     all_items.push((None, entry.target.clone()));
                 }
                 let all_paths: Vec<String> = all_items.iter().map(|(_, p)| p.clone()).collect();
-                Some((entry, all_items, all_paths))
+                Some((false, entry, all_items, all_paths))
             })
             .flatten();
-            if let Some((ent, all_items, all_paths)) = key_ctx {
+            if let Some((is_rb, ent, all_items, all_paths)) = key_ctx {
+                if is_rb {
+                    if !ctrl && !shift && vk == VK_RETURN.0 {
+                        shell_open(&ent.target, "");
+                    }
+                    return LRESULT(0);
+                }
                 match (ctrl, shift, vk) {
                     (true, true, 0x43) => {
                         let _ = clipboard_set_quoted_paths(hwnd, &all_paths);
@@ -1684,11 +1740,30 @@ unsafe extern "system" fn free_icon_wnd_proc(
                 if !ctrl && !already_sel {
                     app.clear_all_selections_except(Some(hwnd));
                 }
-                let (fi_id, fi_target, fi_entry) = {
+                let (fi_id, fi_target, fi_entry, fi_is_rb) = {
                     let fi = app.free_icons.iter_mut().find(|f| f.hwnd == hwnd)?;
                     fi.set_selected(&app.gpu, true);
-                    (fi.id.clone(), fi.target.clone(), fi.to_box_entry())
+                    (
+                        fi.id.clone(),
+                        fi.target.clone(),
+                        fi.to_box_entry(),
+                        fi.is_recycle_bin(),
+                    )
                 };
+                if fi_is_rb {
+                    app.clear_all_selections_except(Some(hwnd));
+                    let out = FreeIconMenuSnapshot {
+                        icon_id: fi_id,
+                        entry: fi_entry,
+                        is_pinned: false,
+                        target_boxes: Vec::new(),
+                        batch_items: Vec::new(),
+                        selected_free_icon_ids: Vec::new(),
+                    };
+                    app.note_selection_activity_mode(hwnd, false);
+                    app.pause_selection_watch();
+                    return Some(out);
+                }
                 let norm = normalize_path(&fi_target);
                 let is_pinned = app
                     .config

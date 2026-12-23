@@ -19,9 +19,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES};
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON,
-    SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SIIGBF_BIGGERSIZEOK,
-    SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+    IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, SHGetStockIconInfo,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
+    SHGSI_ICON, SHGSI_LARGEICON, SHSTOCKICONINFO, SIID_RECYCLER, SIID_RECYCLERFULL,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetClassLongPtrW, GetIconInfo, GetWindowThreadProcessId, IsHungAppWindow,
@@ -203,6 +204,13 @@ impl IconPool {
     }
 
     fn resolve_cache_key(&mut self, path: &str, known_meta: Option<(bool, u64, u64)>) -> String {
+        if crate::config::is_recycle_bin_target(path) {
+            return if crate::win32::query_recycle_bin_item_count() > 0 {
+                "sys:recycle:full".to_string()
+            } else {
+                "sys:recycle:empty".to_string()
+            };
+        }
         let norm = normalize_path(path);
         if let Some((cached_key, ts)) = self.path_key_cache.get(&norm) {
             if ts.elapsed() < PATH_KEY_TTL {
@@ -646,7 +654,33 @@ fn extract_icon_from_path_inner(path: &str, size: i32) -> Option<IconPixels> {
     None
 }
 
+fn extract_recycle_bin_icon(size: i32, full: bool) -> Option<IconPixels> {
+    let max_side = size.max(48) as u32;
+    let mut sii = SHSTOCKICONINFO {
+        cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+        ..Default::default()
+    };
+    let siid = if full { SIID_RECYCLERFULL } else { SIID_RECYCLER };
+    unsafe {
+        if SHGetStockIconInfo(siid, SHGSI_ICON | SHGSI_LARGEICON, &mut sii).is_ok()
+            && !sii.hIcon.0.is_null()
+        {
+            let px = hicon_to_pixels(sii.hIcon);
+            let _ = DestroyIcon(sii.hIcon);
+            return px.map(|p| downsample_if_needed(normalize_icon_pixels(p, false), max_side));
+        }
+    }
+    None
+}
+
 fn extract_icon_from_path(path: &str, size: i32) -> Option<IconPixels> {
+    if crate::config::is_recycle_bin_target(path) {
+        if let Some(px) = extract_icon_from_path_inner(path, size) {
+            return Some(px);
+        }
+        let full = crate::win32::query_recycle_bin_item_count() > 0;
+        return extract_recycle_bin_icon(size, full);
+    }
     let trimmed = path.trim();
     let lower = trimmed.to_ascii_lowercase();
     if let Some(aumid) = lower

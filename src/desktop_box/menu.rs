@@ -472,6 +472,80 @@ pub fn run_box_context_menu(box_hwnd: HWND, snap: BoxContextMenuSnapshot) {
                     can_paste,
                 );
             });
+    } else if snap
+        .hit_entry
+        .as_ref()
+        .is_some_and(|(_, e)| crate::config::is_recycle_bin_target(&e.target))
+    {
+        const CMD_RB_OPEN: usize = 490;
+        const CMD_RB_EMPTY: usize = 491;
+        const CMD_RB_TO_DESKTOP: usize = 492;
+        const CMD_RB_HIDE: usize = 493;
+
+        let item_count = crate::win32::query_recycle_bin_item_count();
+        let empty_label = if item_count > 0 {
+            format!("清空回收站（{} 项）…", item_count)
+        } else {
+            "清空回收站".to_string()
+        };
+        let rb_target = snap.hit_entry.as_ref().unwrap().1.target.clone();
+        let compatible_boxes: Vec<(HWND, String)> = snap
+            .other_move_boxes
+            .iter()
+            .filter(|(_, _, m)| matches!(m, BoxMode::DesktopGroup | BoxMode::Shortcuts))
+            .map(|(h, t, _)| (*h, t.clone()))
+            .collect();
+
+        menu.default_item(CMD_RB_OPEN, "打开回收站")
+            .item_enabled(CMD_RB_EMPTY, &empty_label, item_count > 0)
+            .separator()
+            .item(CMD_RB_TO_DESKTOP, "移出到桌面空白处");
+        if !compatible_boxes.is_empty() {
+            menu.submenu("移动到格子", |sub| {
+                for (i, (_, title)) in compatible_boxes.iter().enumerate() {
+                    sub.item(CMD_MOVE_TO_BOX_BASE + i, title);
+                }
+            });
+        }
+        menu.separator()
+            .item(CMD_RB_HIDE, "隐藏回收站图标");
+
+        let rb_cmd = menu.track(box_hwnd, pt, false);
+        if rb_cmd >= CMD_MOVE_TO_BOX_BASE
+            && rb_cmd < CMD_MOVE_TO_BOX_BASE + compatible_boxes.len()
+        {
+            let dest_hwnd = compatible_boxes[rb_cmd - CMD_MOVE_TO_BOX_BASE].0;
+            handle_drop_into_box_at(
+                dest_hwnd,
+                vec![rb_target.clone()],
+                None,
+                None,
+                vec![(snap.box_id, normalize_path(&rb_target))],
+            );
+            return;
+        }
+        match rb_cmd {
+            CMD_RB_OPEN => shell_open(&rb_target, ""),
+            CMD_RB_EMPTY => {
+                let _ = crate::win32::empty_recycle_bin(box_hwnd);
+                crate::with_app_mut(|app| app.refresh_all_boxes());
+            }
+            CMD_RB_TO_DESKTOP => {
+                let mut drop_pt = pt;
+                if drop_pt.x == 0 && drop_pt.y == 0 {
+                    let _ = unsafe { GetCursorPos(&mut drop_pt) };
+                }
+                crate::place_files_as_free_icons(
+                    vec![(Some(snap.box_id), rb_target)],
+                    drop_pt,
+                );
+            }
+            CMD_RB_HIDE => {
+                crate::with_app_mut(|app| app.set_recycle_bin_visible(false));
+            }
+            _ => {}
+        }
+        return;
     } else if let Some((_, ref entry)) = snap.hit_entry {
         // 命中条目：删除紧跟在剪切/复制/粘贴下方，其余低频与设置项收在后面
         menu.default_item(CMD_OPEN_ITEM, "打开");
@@ -630,7 +704,7 @@ pub fn run_box_context_menu(box_hwnd: HWND, snap: BoxContextMenuSnapshot) {
                     true
                 };
                 if proceed && recycle_file(box_hwnd, &entry.target) {
-                    crate::with_app_mut(|app| app.refresh_all_boxes());
+                    crate::with_app_mut(|app| app.refresh_all_boxes_after_delete());
                 }
             }
         }

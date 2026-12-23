@@ -604,12 +604,17 @@ impl DesktopBoxWindow {
                 self.watched_last_write = false;
                 self.watcher_tag = None;
                 for it in &cfg.items {
-                    if !Path::new(&it.target).exists() {
+                    let is_rb = crate::config::is_recycle_bin_target(&it.target);
+                    if is_rb {
+                        if !app_cfg.show_recycle_bin {
+                            continue;
+                        }
+                    } else if !Path::new(&it.target).exists() {
                         continue;
                     }
                     list.push(BoxEntry::from_path_opts(
                         it.target.clone(),
-                        None,
+                        is_rb.then(|| "回收站".to_string()),
                         cfg.show_extensions,
                     ));
                 }
@@ -678,7 +683,13 @@ impl DesktopBoxWindow {
                 self.watched_last_write = false;
                 self.watcher_tag = None;
                 for it in &cfg.items {
-                    let name_ovr = if cfg.show_extensions && Path::new(&it.target).exists() {
+                    let is_rb = crate::config::is_recycle_bin_target(&it.target);
+                    if is_rb && !app_cfg.show_recycle_bin {
+                        continue;
+                    }
+                    let name_ovr = if is_rb {
+                        Some("回收站".to_string())
+                    } else if cfg.show_extensions && Path::new(&it.target).exists() {
                         None
                     } else {
                         Some(it.name.clone())

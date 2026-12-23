@@ -12,11 +12,12 @@ pub use process::{
     terminate_app_processes, TargetProcessInfo,
 };
 pub use shell::{
-    extract_dropped_files, is_desktop_icons_visible, is_fullscreen_exclusive_active,
-    is_generic_shared_dir, known_public_desktop_dir, open_in_explorer_select, pick_file_dialog,
-    pick_folder_dialog, resolve_aumid_to_installed_exe, resolve_effective_exe,
-    resolve_effective_exe_with_origin, resolve_lnk_aumid, resolve_verified_direct_exe,
-    resolve_windowsapps_aumid_and_exe, set_desktop_icons_visible, set_desktop_icons_visible_fast,
+    empty_recycle_bin, extract_dropped_files, is_desktop_icons_visible,
+    is_fullscreen_exclusive_active, is_generic_shared_dir, known_public_desktop_dir,
+    open_in_explorer_select, pick_file_dialog, pick_folder_dialog, query_recycle_bin_item_count,
+    resolve_aumid_to_installed_exe, resolve_effective_exe, resolve_effective_exe_with_origin,
+    resolve_lnk_aumid, resolve_verified_direct_exe, resolve_windowsapps_aumid_and_exe,
+    restore_desktop_icons_with_retry, set_desktop_icons_visible, set_desktop_icons_visible_fast,
     shell_open, shell_open_as_admin, supports_run_as_admin, ResolvedExeOrigin,
 };
 pub use system::{

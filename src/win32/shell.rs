@@ -24,11 +24,12 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
 use windows::Win32::UI::Shell::{
     DragQueryFileW, FOLDERID_PublicDesktop, FileOpenDialog, IFileOpenDialog, IShellItem,
-    IShellLinkW, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, SHParseDisplayName,
-    SHQueryUserNotificationState, ShellExecuteExW, ShellLink, FOS_FILEMUSTEXIST,
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, HDROP, KNOWN_FOLDER_FLAG, QUNS_BUSY,
-    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
-    SEE_MASK_UNICODE, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, SLGP_RAWPATH,
+    IShellLinkW, SHEmptyRecycleBinW, SHGetKnownFolderPath, SHOpenFolderAndSelectItems,
+    SHParseDisplayName, SHQueryRecycleBinW, SHQueryUserNotificationState, ShellExecuteExW,
+    ShellLink, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, HDROP, KNOWN_FOLDER_FLAG,
+    QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SEE_MASK_FLAG_NO_UI,
+    SEE_MASK_NOASYNC, SEE_MASK_UNICODE, SHELLEXECUTEINFOW, SHQUERYRBINFO, SIGDN_FILESYSPATH,
+    SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumWindows, FindWindowExW, FindWindowW, GetForegroundWindow,
@@ -677,6 +678,39 @@ pub fn set_desktop_icons_visible(show: bool) -> bool {
 /// 崩溃钩子专用快速恢复（超时缩短至 150ms 且不睡眠等待，避免阻塞异常报告）
 pub fn set_desktop_icons_visible_fast(show: bool) -> bool {
     set_desktop_icons_visible_inner(show, 150, false)
+}
+
+/// 正常退出专用：带重试地恢复 Windows 原生桌面图标（不触发多余 Z-Order 重排）
+pub fn restore_desktop_icons_with_retry(attempts: u32) -> bool {
+    let max_tries = attempts.max(1);
+    for i in 0..max_tries {
+        if set_desktop_icons_visible_inner(true, 800, true) {
+            return true;
+        }
+        if i + 1 < max_tries {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+    }
+    is_desktop_icons_visible()
+}
+
+/// 查询系统回收站当前项目总数（失败时按空处理）
+pub fn query_recycle_bin_item_count() -> u64 {
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info).is_ok() };
+    if ok {
+        info.i64NumItems.max(0) as u64
+    } else {
+        0
+    }
+}
+
+/// 调用系统原生对话框清空回收站（保留确认提示、进度与音效）
+pub fn empty_recycle_bin(owner: HWND) -> bool {
+    unsafe { SHEmptyRecycleBinW(owner, PCWSTR::null(), 0).is_ok() }
 }
 
 fn set_desktop_icons_visible_inner(show: bool, timeout_ms: u32, verify_retry: bool) -> bool {

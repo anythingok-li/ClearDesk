@@ -35,6 +35,11 @@ pub fn display_name_for_entry_opts(
     fallback: &str,
     show_extensions: bool,
 ) -> String {
+    if crate::config::is_recycle_bin_target(fallback)
+        || crate::config::is_recycle_bin_target(&path.to_string_lossy())
+    {
+        return "回收站".to_string();
+    }
     if is_dir {
         return path
             .file_name()
@@ -67,6 +72,9 @@ pub fn display_name_for_entry_opts(
 }
 
 pub fn file_type_label(path: &str, is_dir: bool) -> String {
+    if crate::config::is_recycle_bin_target(path) {
+        return "系统项目".to_string();
+    }
     if is_dir {
         return "文件夹".to_string();
     }

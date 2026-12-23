@@ -43,6 +43,7 @@ pub enum TrayAction {
     DockToggleTopmost,
     DockToggleLock,
     ToggleClock,
+    ToggleRecycleBin,
     CollapseAllBoxes,
     ExpandAllBoxes,
     OpenConfigDir,
@@ -150,6 +151,7 @@ pub fn show_tray_menu(
     dock_topmost: bool,
     dock_locked: bool,
     clock_visible: bool,
+    recycle_bin_visible: bool,
     has_organized: bool,
     saved_layout_at: Option<&str>,
 ) -> TrayAction {
@@ -174,6 +176,7 @@ pub fn show_tray_menu(
     const CMD_DOCK_TOPMOST: usize = 42;
     const CMD_DOCK_LOCK: usize = 43;
     const CMD_TOGGLE_CLOCK: usize = 8;
+    const CMD_TOGGLE_RECYCLE_BIN: usize = 9;
     const CMD_TOGGLE_NATIVE_ICONS: usize = 12;
     const CMD_REFRESH: usize = 5;
     const CMD_COLLAPSE_ALL: usize = 20;
@@ -202,6 +205,7 @@ pub fn show_tray_menu(
         sub.item(CMD_DOCK_RESET_POS, "重置 Dock 到屏幕正下方");
     });
     menu.checked(CMD_TOGGLE_CLOCK, "显示桌面时钟", clock_visible);
+    menu.checked(CMD_TOGGLE_RECYCLE_BIN, "显示回收站", recycle_bin_visible);
     menu.checked(CMD_TOGGLE_NATIVE_ICONS, "显示系统原生图标", native_vis);
     menu.separator();
     menu.item(CMD_REFRESH, "刷新窗口与目录");
@@ -232,6 +236,7 @@ pub fn show_tray_menu(
         CMD_DOCK_TOPMOST => TrayAction::DockToggleTopmost,
         CMD_DOCK_LOCK => TrayAction::DockToggleLock,
         CMD_TOGGLE_CLOCK => TrayAction::ToggleClock,
+        CMD_TOGGLE_RECYCLE_BIN => TrayAction::ToggleRecycleBin,
         CMD_COLLAPSE_ALL => TrayAction::CollapseAllBoxes,
         CMD_EXPAND_ALL => TrayAction::ExpandAllBoxes,
         CMD_OPEN_CFG_DIR => TrayAction::OpenConfigDir,

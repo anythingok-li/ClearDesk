@@ -28,6 +28,12 @@ pub const MAX_FREE_ICONS_COUNT: usize = 256;
 pub const MAX_DOCK_PINNED_COUNT: usize = 128;
 pub const MAX_BOX_ITEMS_COUNT: usize = 4096;
 pub const MIN_BOX_WIDTH_DIP: i32 = 150;
+pub const RECYCLE_BIN_ICON_ID: &str = "sys-recycle-bin";
+pub const RECYCLE_BIN_TARGET: &str = "shell:RecycleBinFolder";
+
+pub fn is_recycle_bin_target(target: &str) -> bool {
+    target.trim().eq_ignore_ascii_case(RECYCLE_BIN_TARGET)
+}
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 static LAST_SAVED_SIG: OnceLock<Mutex<HashMap<String, (u64, u64)>>> = OnceLock::new();
@@ -160,6 +166,9 @@ pub struct AppConfig {
     /// 记录是否由 Rust Desk 主动隐藏了 Windows 原生桌面图标（用于退出或异常崩溃时安全恢复）
     #[serde(default)]
     pub hid_native_desktop_icons: bool,
+    /// 是否在桌面上显示虚拟「回收站」自由图标
+    #[serde(default = "default_true")]
+    pub show_recycle_bin: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -621,6 +630,7 @@ impl Default for AppConfig {
             clock: ClockConfig::default(),
             free_icons: Vec::new(),
             hid_native_desktop_icons: false,
+            show_recycle_bin: true,
         }
     }
 }

@@ -75,10 +75,10 @@ use crate::app_msg::{
 };
 use crate::clock::DesktopClockWindow;
 use crate::config::{
-    config_dir, format_current_local_timestamp, AppConfig, AsyncConfigSaveReport,
-    AsyncConfigSaver, BoxAccent, BoxMode, ClockConfig, DesktopBoxConfig, DockPositionMode,
-    FreeIconConfig, LayoutSnapshot, ShortcutEntry, SortBy, ViewMode, MAX_BOXES_COUNT,
-    MAX_FREE_ICONS_COUNT,
+    config_dir, format_current_local_timestamp, is_recycle_bin_target, AppConfig,
+    AsyncConfigSaveReport, AsyncConfigSaver, BoxAccent, BoxMode, ClockConfig, DesktopBoxConfig,
+    DockPositionMode, FreeIconConfig, LayoutSnapshot, ShortcutEntry, SortBy, ViewMode,
+    MAX_BOXES_COUNT, MAX_FREE_ICONS_COUNT, RECYCLE_BIN_ICON_ID, RECYCLE_BIN_TARGET,
 };
 use crate::d2d::{GpuContext, Rgba};
 use crate::desktop_box::{
@@ -93,7 +93,8 @@ use crate::guide::AlignGuideOverlay;
 use crate::icon::IconPool;
 use crate::organizer::{
     clear_organized_boxes, desktop_dirs, has_organized_boxes, organize_desktop_virtual,
-    prune_missing_desktop_group_items, prune_missing_desktop_group_items_with_grace,
+    path_entry_exists_or_volume_offline, prune_missing_desktop_group_items,
+    prune_missing_desktop_group_items_with_grace,
 };
 use crate::shell_ops::clear_clipboard;
 use crate::tracker::WindowTracker;
@@ -110,8 +111,9 @@ use crate::win32::{
     is_desktop_foreground, is_desktop_icons_visible, is_fullscreen_exclusive_active,
     is_taskbar_auto_hide_enabled, pick_folder_dialog, place_windows_in_z_chain,
     primary_monitor_and_dock_bottom, resolve_aumid_to_installed_exe, resolve_effective_exe,
-    resolve_windowsapps_aumid_and_exe, scale_f32, scale_i32, set_autostart,
-    set_desktop_icons_visible, set_desktop_icons_visible_fast, shell_open, to_wide, unscale_i32,
+    resolve_windowsapps_aumid_and_exe, restore_desktop_icons_with_retry, scale_f32, scale_i32,
+    set_autostart, set_desktop_icons_visible, set_desktop_icons_visible_fast, shell_open, to_wide,
+    unscale_i32,
 };
 use crate::win32_raii::{catch_wndproc, register_window_class, OleGuard, OwnedHandle};
 
@@ -1027,7 +1029,7 @@ impl AppRuntime {
             }
         }
         for fi in &self.free_icons {
-            if fi.is_selected() {
+            if fi.is_selected() && fi.is_visible() && !fi.is_recycle_bin() {
                 out.push((None, fi.to_box_entry()));
             }
         }
@@ -1087,6 +1089,9 @@ impl AppRuntime {
                 }
             }
             for fi in &self.free_icons {
+                if !fi.is_visible() {
+                    continue;
+                }
                 let mut r = RECT::default();
                 if unsafe { GetWindowRect(fi.hwnd, &mut r) }.is_ok()
                     && pt.x >= r.left
@@ -1318,6 +1323,72 @@ impl AppRuntime {
         }
     }
 
+    fn free_icon_should_be_visible(&self, fcfg: &FreeIconConfig) -> bool {
+        free_icon_should_be_visible(
+            self.boxes_visible,
+            self.config.show_recycle_bin,
+            is_recycle_bin_target(&fcfg.target),
+            if is_recycle_bin_target(&fcfg.target) {
+                true
+            } else {
+                path_entry_exists_or_volume_offline(&fcfg.target)
+            },
+        )
+    }
+
+    pub fn ensure_recycle_bin_in_config(&mut self) -> bool {
+        if !self.config.show_recycle_bin {
+            return false;
+        }
+        if has_recycle_bin_anywhere(&self.config) {
+            return false;
+        }
+        let (x, y) = compute_default_recycle_bin_pos(&self.config);
+        self.config.free_icons.push(FreeIconConfig {
+            id: RECYCLE_BIN_ICON_ID.to_string(),
+            target: RECYCLE_BIN_TARGET.to_string(),
+            x,
+            y,
+        });
+        true
+    }
+
+    pub fn refresh_recycle_bin_icon(&mut self) {
+        if self.fullscreen_paused || self.session_paused {
+            return;
+        }
+        for fi in &mut self.free_icons {
+            if fi.is_recycle_bin() && fi.is_visible() {
+                fi.refresh_icon_if_needed(&self.gpu, &mut self.icons);
+            }
+        }
+        if self.boxes_visible {
+            for bx in &mut self.boxes {
+                if let Some(bcfg) = self.config.boxes.iter().find(|c| c.id == bx.id) {
+                    if bcfg
+                        .items
+                        .iter()
+                        .any(|it| is_recycle_bin_target(&it.target))
+                    {
+                        bx.render(&self.gpu, &mut self.icons, bcfg);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn set_recycle_bin_visible(&mut self, visible: bool) {
+        self.config.show_recycle_bin = visible;
+        if visible {
+            self.ensure_recycle_bin_in_config();
+        }
+        let _ = self.save_config_now();
+        self.refresh_all_boxes();
+        if visible {
+            self.sync_desktop_layer_z_order(true);
+        }
+    }
+
     pub fn sync_free_icons(&mut self) {
         let valid_ids: HashSet<&str> = self
             .config
@@ -1327,14 +1398,22 @@ impl AppRuntime {
             .collect();
         self.free_icons.retain(|w| valid_ids.contains(w.id.as_str()));
 
+        let mut visible_flags = Vec::with_capacity(self.config.free_icons.len());
         for fcfg in &self.config.free_icons {
+            visible_flags.push(self.free_icon_should_be_visible(fcfg));
+        }
+
+        for (fcfg, should_vis) in self.config.free_icons.iter().zip(visible_flags) {
             if let Some(existing) = self.free_icons.iter_mut().find(|w| w.id == fcfg.id) {
-                existing.sync_from_config(&self.gpu, fcfg, &mut self.icons, self.boxes_visible);
+                if !should_vis && existing.is_selected() {
+                    existing.set_selected(&self.gpu, false);
+                }
+                existing.sync_from_config(&self.gpu, fcfg, &mut self.icons, should_vis);
             } else if let Ok(win) = FreeDesktopIconWindow::create(
                 &self.gpu,
                 fcfg,
                 &mut self.icons,
-                self.boxes_visible,
+                should_vis,
             ) {
                 self.free_icons.push(win);
             }
@@ -1393,6 +1472,20 @@ impl AppRuntime {
         self.schedule_idle_trim();
     }
 
+    /// 程序内主动删除后的零延迟刷新：立即移除已删除条目并刷新格子、自由图标与回收站状态
+    pub fn refresh_all_boxes_after_delete(&mut self) {
+        let pruned = prune_missing_desktop_group_items(&mut self.config);
+        self.missing_since.clear();
+        unsafe {
+            let _ = KillTimer(self.coord_hwnd, TIMER_PRUNE_GRACE);
+        }
+        if pruned {
+            self.mark_config_dirty();
+        }
+        self.refresh_all_boxes();
+        self.refresh_recycle_bin_icon();
+    }
+
     pub fn refresh_all_boxes(&mut self) {
         self.icons.invalidate_path_keys();
         self.prune_missing_with_grace();
@@ -1408,6 +1501,9 @@ impl AppRuntime {
             }
         }
         self.sync_free_icons();
+        if !defer_render {
+            self.refresh_recycle_bin_icon();
+        }
         if !defer_render {
             for fi in &mut self.free_icons {
                 fi.refresh_icon_if_needed(&self.gpu, &mut self.icons);
@@ -1469,7 +1565,9 @@ impl AppRuntime {
                 }
             }
             for fi in &self.free_icons {
-                own_hwnds.push(fi.hwnd);
+                if fi.is_visible() {
+                    own_hwnds.push(fi.hwnd);
+                }
             }
         }
         if self.clock.is_visible() {
@@ -1835,7 +1933,9 @@ pub fn place_files_as_free_icons(items: Vec<(Option<String>, String)>, drop_scre
         let mut valid_items: Vec<(Option<String>, String, String)> = Vec::new();
         for (source_box_id, file_path) in items {
             let norm = normalize_path(&file_path);
-            if seen.insert(norm.clone()) && Path::new(&file_path).exists() {
+            if seen.insert(norm.clone())
+                && (is_recycle_bin_target(&file_path) || Path::new(&file_path).exists())
+            {
                 valid_items.push((source_box_id, file_path, norm));
             }
         }
@@ -1899,7 +1999,11 @@ pub fn place_files_as_free_icons(items: Vec<(Option<String>, String)>, drop_scre
                     win.sync_from_config(&app.gpu, &fcfg, &mut app.icons, app.boxes_visible);
                 }
             } else {
-                let id = app.config.next_free_icon_id();
+                let id = if is_recycle_bin_target(&file_path) {
+                    RECYCLE_BIN_ICON_ID.to_string()
+                } else {
+                    app.config.next_free_icon_id()
+                };
                 app.config.free_icons.push(FreeIconConfig {
                     id,
                     target: file_path,
@@ -1954,6 +2058,9 @@ pub fn build_delete_plan(
     let mut disk_targets = Vec::new();
     let mut seen_disk = HashSet::new();
     for (src_id, path) in items {
+        if is_recycle_bin_target(path) {
+            continue;
+        }
         let is_shortcut_src = src_id
             .as_deref()
             .is_some_and(|id| shortcut_box_ids.contains(id));
@@ -2045,14 +2152,14 @@ pub fn execute_delete_selected_items(
         {
             with_app_mut(|app| {
                 app.remove_shortcut_items_from_boxes(&plan.shortcut_removals, None);
-                app.refresh_all_boxes();
+                app.refresh_all_boxes_after_delete();
             });
         }
     } else if !plan.disk_targets.is_empty()
         && crate::shell_ops::recycle_files_batch(owner, &plan.disk_targets)
     {
         with_app_mut(|app| {
-            app.refresh_all_boxes();
+            app.refresh_all_boxes_after_delete();
         });
     }
     with_app_mut(|app| app.resume_selection_watch(true));
@@ -2087,6 +2194,123 @@ pub fn return_free_icon_to_inbox(icon_id: &str) {
         let _ = app.save_config_now();
         app.refresh_all_boxes();
     });
+}
+
+fn has_recycle_bin_anywhere(cfg: &AppConfig) -> bool {
+    if cfg
+        .free_icons
+        .iter()
+        .any(|f| is_recycle_bin_target(&f.target))
+    {
+        return true;
+    }
+    cfg.boxes.iter().any(|b| {
+        matches!(b.mode, BoxMode::DesktopGroup | BoxMode::Shortcuts)
+            && b.items.iter().any(|it| is_recycle_bin_target(&it.target))
+    })
+}
+
+fn free_icon_should_be_visible(
+    boxes_visible: bool,
+    show_recycle_bin: bool,
+    is_recycle_bin: bool,
+    target_exists_or_offline: bool,
+) -> bool {
+    if !boxes_visible {
+        return false;
+    }
+    if is_recycle_bin {
+        show_recycle_bin
+    } else {
+        target_exists_or_offline
+    }
+}
+
+fn compute_default_recycle_bin_pos_in_bounds(
+    screen_w_dip: i32,
+    screen_h_dip: i32,
+    occupied: &[(i32, i32, i32, i32)],
+) -> (i32, i32) {
+    let margin_x = 16;
+    let margin_y = 20;
+    let icon_w = FREE_ICON_W_DIP;
+    let icon_h = FREE_ICON_H_DIP;
+    let safe_bottom = (screen_h_dip - 88).max(icon_h + margin_y);
+    let max_x = (screen_w_dip - icon_w - margin_x).max(margin_x);
+    let step_x = icon_w + 14;
+    let step_y = icon_h + 14;
+
+    let overlaps = |x: i32, y: i32| {
+        occupied.iter().any(|&(ox, oy, ow, oh)| {
+            x < ox + ow && x + icon_w > ox && y < oy + oh && y + icon_h > oy
+        })
+    };
+
+    // 优先尝试底部左右角与右侧空白列，避免覆盖已整理格子与 Dock
+    let preferred_x = [margin_x, max_x];
+    let mut y = safe_bottom - icon_h;
+    while y >= margin_y {
+        for &x in &preferred_x {
+            if !overlaps(x, y) {
+                return (x, y);
+            }
+        }
+        y -= step_y;
+    }
+
+    let mut x = max_x;
+    while x >= margin_x {
+        let mut cy = safe_bottom - icon_h;
+        while cy >= margin_y {
+            if !overlaps(x, cy) {
+                return (x, cy);
+            }
+            cy -= step_y;
+        }
+        x -= step_x;
+    }
+    (margin_x, (safe_bottom - icon_h).max(margin_y))
+}
+
+fn compute_default_recycle_bin_pos(cfg: &AppConfig) -> (i32, i32) {
+    let dpi = 96.0f32;
+    let (rc_mon, safe_bottom) = primary_monitor_and_dock_bottom();
+    let sw = unscale_i32(rc_mon.right - rc_mon.left, dpi).max(800);
+    let sh = unscale_i32(safe_bottom - rc_mon.top + 88, dpi).max(600);
+    let mut occupied: Vec<(i32, i32, i32, i32)> = cfg
+        .boxes
+        .iter()
+        .map(|b| (b.x, b.y, b.width, if b.collapsed { 38 } else { b.height }))
+        .collect();
+    for fi in &cfg.free_icons {
+        occupied.push((fi.x, fi.y, FREE_ICON_W_DIP, FREE_ICON_H_DIP));
+    }
+    if cfg.clock.enabled {
+        let cx = cfg.clock.x.unwrap_or_else(|| (sw - cfg.clock.width) / 2);
+        occupied.push((cx, cfg.clock.y, cfg.clock.width, cfg.clock.height));
+    }
+    compute_default_recycle_bin_pos_in_bounds(sw, sh, &occupied)
+}
+
+fn restore_native_desktop_icons_on_exit(owner: HWND) {
+    if !HID_NATIVE_ICONS.load(Ordering::Acquire) {
+        return;
+    }
+    if restore_desktop_icons_with_retry(3) {
+        HID_NATIVE_ICONS.store(false, Ordering::Release);
+        with_app_mut(|app| {
+            if app.config.hid_native_desktop_icons {
+                app.config.hid_native_desktop_icons = false;
+                let _ = app.save_config_now();
+            }
+        });
+    } else {
+        info_dialog(
+            owner,
+            "未能自动恢复桌面图标",
+            "退出时未能自动恢复 Windows 原生桌面图标（Explorer 可能暂时无响应）。\n\n请在桌面空白处右键「查看 → 显示桌面图标」手动恢复，或运行 ClearDesk.exe --restore-desktop-icons。",
+        );
+    }
 }
 
 fn should_auto_hide_native_icons_on_startup(has_organized: bool, created_box_count: usize) -> bool {
@@ -2987,6 +3211,7 @@ unsafe extern "system" fn coord_wnd_proc(
                             app.config.dock.always_on_top,
                             app.config.dock.position_locked,
                             app.clock.is_visible(),
+                            app.config.show_recycle_bin,
                             has_organized_boxes(&app.config),
                             app.saved_layout_at.clone(),
                         )
@@ -2997,6 +3222,7 @@ unsafe extern "system" fn coord_wnd_proc(
                         dock_topmost,
                         dock_locked,
                         clock_vis,
+                        recycle_vis,
                         has_org,
                         saved_at,
                     )) = state
@@ -3008,6 +3234,7 @@ unsafe extern "system" fn coord_wnd_proc(
                             dock_topmost,
                             dock_locked,
                             clock_vis,
+                            recycle_vis,
                             has_org,
                             saved_at.as_deref(),
                         ) {
@@ -3067,6 +3294,12 @@ unsafe extern "system" fn coord_wnd_proc(
                             TrayAction::ToggleClock => {
                                 mutate_clock(|c| c.enabled = !c.enabled);
                             }
+                            TrayAction::ToggleRecycleBin => {
+                                with_app_mut(|app| {
+                                    let next = !app.config.show_recycle_bin;
+                                    app.set_recycle_bin_visible(next);
+                                });
+                            }
                             TrayAction::CollapseAllBoxes => {
                                 with_app_mut(|app| app.set_all_boxes_collapsed(true));
                             }
@@ -3117,10 +3350,8 @@ unsafe extern "system" fn coord_wnd_proc(
                                         return LRESULT(0);
                                     }
                                 }
-                                // 安全退出前：若程序曾隐藏系统原生桌面图标，主动恢复并清除标志
-                                if HID_NATIVE_ICONS.load(Ordering::Acquire) {
-                                    apply_native_desktop_icons_visible(true);
-                                }
+                                // 安全退出前：仅当程序曾隐藏系统原生桌面图标时，带重试恢复（不触发多余 Z-Order 重排）
+                                restore_native_desktop_icons_on_exit(hwnd);
                                 with_app_mut(|app| {
                                     for mut w in app._desktop_watchers.drain(..) {
                                         w.stop();
@@ -3244,7 +3475,16 @@ fn run() -> Result<(), String> {
         HID_NATIVE_ICONS.store(config.hid_native_desktop_icons, Ordering::Release);
         let migrated_store_pins = migrate_windowsapps_pins(&mut config);
         prune_missing_desktop_group_items(&mut config);
-        if migrated_store_pins {
+        if config.show_recycle_bin && !has_recycle_bin_anywhere(&config) {
+            let (rx, ry) = compute_default_recycle_bin_pos(&config);
+            config.free_icons.push(FreeIconConfig {
+                id: RECYCLE_BIN_ICON_ID.to_string(),
+                target: RECYCLE_BIN_TARGET.to_string(),
+                x: rx,
+                y: ry,
+            });
+            let _ = config.save();
+        } else if migrated_store_pins {
             let _ = config.save();
         }
 
@@ -3282,7 +3522,17 @@ fn run() -> Result<(), String> {
 
         let mut free_icons = Vec::new();
         for fcfg in &config.free_icons {
-            if let Ok(win) = FreeDesktopIconWindow::create(&gpu, fcfg, &mut icons, true) {
+            let should_vis = free_icon_should_be_visible(
+                true,
+                config.show_recycle_bin,
+                is_recycle_bin_target(&fcfg.target),
+                if is_recycle_bin_target(&fcfg.target) {
+                    true
+                } else {
+                    path_entry_exists_or_volume_offline(&fcfg.target)
+                },
+            );
+            if let Ok(win) = FreeDesktopIconWindow::create(&gpu, fcfg, &mut icons, should_vis) {
                 free_icons.push(win);
             }
         }
@@ -3846,6 +4096,44 @@ mod tests {
         assert!(!should_auto_hide_native_icons_on_startup(false, 2));
         assert!(!should_auto_hide_native_icons_on_startup(true, 0));
         assert!(should_auto_hide_native_icons_on_startup(true, 4));
+    }
+
+    #[test]
+    fn free_icon_visibility_hides_missing_files_and_respects_recycle_toggle() {
+        assert!(free_icon_should_be_visible(true, true, false, true));
+        assert!(!free_icon_should_be_visible(true, true, false, false));
+        assert!(!free_icon_should_be_visible(false, true, false, true));
+        assert!(free_icon_should_be_visible(true, true, true, false));
+        assert!(!free_icon_should_be_visible(true, false, true, true));
+        assert!(!free_icon_should_be_visible(false, true, true, true));
+    }
+
+    #[test]
+    fn default_recycle_bin_pos_avoids_occupied_left_bottom_corner() {
+        let occupied = [(0, 0, 200, 900)];
+        let (x, y) = compute_default_recycle_bin_pos_in_bounds(1536, 960, &occupied);
+        assert!(x >= 200);
+        assert!(y >= 20);
+    }
+
+    #[test]
+    fn recycle_bin_detection_and_delete_plan_protect_virtual_item() {
+        let mut cfg = AppConfig::default();
+        assert!(!has_recycle_bin_anywhere(&cfg));
+        cfg.boxes[0].mode = BoxMode::DesktopGroup;
+        cfg.boxes[0].items.push(ShortcutEntry {
+            name: "回收站".to_string(),
+            target: RECYCLE_BIN_TARGET.to_string(),
+        });
+        assert!(has_recycle_bin_anywhere(&cfg));
+
+        let shortcut_ids = HashSet::new();
+        let plan = build_delete_plan(
+            &[(Some("org-apps".to_string()), RECYCLE_BIN_TARGET.to_string())],
+            &shortcut_ids,
+        );
+        assert!(plan.disk_targets.is_empty());
+        assert!(plan.shortcut_removals.is_empty());
     }
 
     #[test]

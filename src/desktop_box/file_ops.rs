@@ -435,17 +435,24 @@ pub fn handle_drop_into_box_at(
         };
 
         let remove_free_for = |cfg: &mut AppConfig, committed_norms: &[String]| -> bool {
-            if copy_only || committed_norms.is_empty() {
+            if committed_norms.is_empty() {
                 return false;
             }
             let before = cfg.free_icons.len();
-            cfg.free_icons
-                .retain(|fi| !committed_norms.contains(&normalize_path(&fi.target)));
+            cfg.free_icons.retain(|fi| {
+                let norm = normalize_path(&fi.target);
+                let is_rb = crate::config::is_recycle_bin_target(&fi.target);
+                if copy_only && !is_rb {
+                    true
+                } else {
+                    !committed_norms.contains(&norm)
+                }
+            });
             cfg.free_icons.len() != before
         };
 
         let remove_shortcuts_for = |cfg: &mut AppConfig, committed_norms: &[String]| -> bool {
-            if copy_only || move_shortcut_sources.is_empty() || committed_norms.is_empty() {
+            if move_shortcut_sources.is_empty() || committed_norms.is_empty() {
                 return false;
             }
             let pairs = filter_confirmed_shortcut_removals(
@@ -455,6 +462,10 @@ pub fn handle_drop_into_box_at(
             );
             let mut removed = false;
             for (sid, norm) in pairs {
+                let is_rb = crate::config::is_recycle_bin_target(&norm);
+                if copy_only && !is_rb {
+                    continue;
+                }
                 if let Some(bcfg) = cfg.boxes.iter_mut().find(|b| b.id == sid) {
                     if bcfg.mode == BoxMode::Shortcuts {
                         let before = bcfg.items.len();
@@ -462,6 +473,24 @@ pub fn handle_drop_into_box_at(
                         if bcfg.items.len() != before {
                             removed = true;
                         }
+                    }
+                }
+            }
+            removed
+        };
+
+        let remove_recycle_bin_from_other_boxes = |cfg: &mut AppConfig, keep_idx: usize| -> bool {
+            let mut removed = false;
+            for (bi, b) in cfg.boxes.iter_mut().enumerate() {
+                if bi == keep_idx {
+                    continue;
+                }
+                if matches!(b.mode, BoxMode::DesktopGroup | BoxMode::Shortcuts) {
+                    let before = b.items.len();
+                    b.items
+                        .retain(|it| !crate::config::is_recycle_bin_target(&it.target));
+                    if b.items.len() != before {
+                        removed = true;
                     }
                 }
             }
@@ -476,25 +505,37 @@ pub fn handle_drop_into_box_at(
                 }
                 let mut new_entries = Vec::with_capacity(files.len());
                 let mut committed_norms = Vec::with_capacity(files.len());
+                let mut includes_rb = false;
                 for f in &files {
+                    let is_rb = crate::config::is_recycle_bin_target(f);
                     let p = Path::new(f);
-                    if !p.exists() {
+                    if !is_rb && !p.exists() {
                         continue;
                     }
                     let norm = normalize_path(f);
+                    if is_rb {
+                        includes_rb = true;
+                    }
                     for (bi, b) in app.config.boxes.iter_mut().enumerate() {
                         if bi != cfg_idx && b.mode == BoxMode::DesktopGroup {
                             b.items.retain(|it| normalize_path(&it.target) != norm);
                         }
                     }
                     new_entries.push(ShortcutEntry {
-                        name: display_name_for_entry(p, p.is_dir(), f),
+                        name: if is_rb {
+                            "回收站".to_string()
+                        } else {
+                            display_name_for_entry(p, p.is_dir(), f)
+                        },
                         target: f.clone(),
                     });
                     committed_norms.push(norm);
                 }
                 if new_entries.is_empty() {
                     return None;
+                }
+                if includes_rb {
+                    remove_recycle_bin_from_other_boxes(&mut app.config, cfg_idx);
                 }
 
                 let target_box = &mut app.config.boxes[cfg_idx];
@@ -531,14 +572,16 @@ pub fn handle_drop_into_box_at(
                     .into_iter()
                     .filter(|f| {
                         let p = Path::new(f);
-                        p.exists() && is_in_desktop_dirs(p)
+                        !crate::config::is_recycle_bin_target(f)
+                            && p.exists()
+                            && is_in_desktop_dirs(p)
                     })
                     .collect();
                 let skipped = total_files.saturating_sub(desktop_files.len());
                 if desktop_files.is_empty() {
                     info_notice = Some((
                         "无法移入桌面未分类",
-                        "「桌面未分类」仅接收真实位于桌面目录下的文件。\n所选项目均为桌面外文件或已不存在，原快捷入口已完整保留。"
+                        "「桌面未分类」仅接收真实位于桌面目录下的文件（回收站等虚拟项目请拖入普通桌面分组或纯快捷格子）。\n原项目已完整保留。"
                             .to_string(),
                     ));
                     return None;
@@ -589,6 +632,18 @@ pub fn handle_drop_into_box_at(
                 }
             }
             BoxMode::Folder => {
+                let real_files: Vec<String> = files
+                    .into_iter()
+                    .filter(|f| !crate::config::is_recycle_bin_target(f))
+                    .collect();
+                if real_files.is_empty() {
+                    info_notice = Some((
+                        "无法移入文件夹格子",
+                        "回收站是系统虚拟项目，不能移入普通磁盘文件夹格子。\n请将它拖入「桌面分组」格子、「纯快捷」格子或留在桌面空白处。"
+                            .to_string(),
+                    ));
+                    return None;
+                }
                 if let Some(folder) = app.config.boxes[cfg_idx].folder_path.clone() {
                     if !Path::new(&folder).is_dir() {
                         return Some(folder);
@@ -598,7 +653,7 @@ pub fn handle_drop_into_box_at(
                         coord_hwnd,
                         box_id: target_id,
                         folder,
-                        files,
+                        files: real_files,
                         precise_insert_idx,
                         copy_only,
                         move_shortcut_sources,
@@ -611,20 +666,32 @@ pub fn handle_drop_into_box_at(
                         .freeze_current_order_as_manual(&mut app.config.boxes[cfg_idx]);
                 }
                 let mut committed_norms = Vec::with_capacity(files.len());
+                let mut includes_rb = false;
                 let new_entries: Vec<ShortcutEntry> = files
                     .into_iter()
                     .map(|f| {
+                        let is_rb = crate::config::is_recycle_bin_target(&f);
+                        if is_rb {
+                            includes_rb = true;
+                        }
                         let p = Path::new(&f);
                         committed_norms.push(normalize_path(&f));
                         ShortcutEntry {
-                            name: display_name_for_entry(p, p.is_dir(), &f),
+                            name: if is_rb {
+                                "回收站".to_string()
+                            } else {
+                                display_name_for_entry(p, p.is_dir(), &f)
+                            },
                             target: f,
                         }
                     })
                     .collect();
 
-                let target_box = &mut app.config.boxes[cfg_idx];
                 let mut changed = false;
+                if includes_rb && remove_recycle_bin_from_other_boxes(&mut app.config, cfg_idx) {
+                    changed = true;
+                }
+                let target_box = &mut app.config.boxes[cfg_idx];
                 if let Some(ins_idx) = precise_insert_idx {
                     if insert_shortcut_entries_at(&mut target_box.items, new_entries, ins_idx) {
                         changed = true;
