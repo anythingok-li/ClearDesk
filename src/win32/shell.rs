@@ -2,6 +2,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 
 use windows::core::{Interface, PCWSTR};
@@ -24,9 +25,10 @@ use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
 use windows::Win32::UI::Shell::{
     DragQueryFileW, FOLDERID_PublicDesktop, FileOpenDialog, IFileOpenDialog, IShellItem,
     IShellLinkW, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, SHParseDisplayName,
-    SHQueryUserNotificationState, ShellExecuteW, ShellLink, FOS_FILEMUSTEXIST,
+    SHQueryUserNotificationState, ShellExecuteExW, ShellLink, FOS_FILEMUSTEXIST,
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, HDROP, KNOWN_FOLDER_FLAG, QUNS_BUSY,
-    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SIGDN_FILESYSPATH, SLGP_RAWPATH,
+    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
+    SEE_MASK_UNICODE, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumWindows, FindWindowExW, FindWindowW, GetForegroundWindow,
@@ -37,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::zorder::is_shell_overlay_class;
-use super::{confirm_dialog, from_wide_slice, get_window_class, to_wide};
+use super::{confirm_dialog, from_wide_slice, get_window_class, info_dialog, to_wide};
 use crate::util::is_unc_path;
 use crate::win32_raii::{catch_ffi, CoTaskMemPtr, ComStaGuard, OwnedRegKey};
 
@@ -329,6 +331,55 @@ pub fn supports_run_as_admin(target: &str) -> bool {
     )
 }
 
+fn normalize_dir_for_explorer(path: &str) -> String {
+    let mut s = path.trim().trim_matches('"').replace('/', "\\");
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
+fn should_open_dir_via_explorer(target: &str, args: &str, is_dir: bool) -> bool {
+    let trimmed = target.trim().trim_matches('"');
+    is_dir
+        && args.trim().is_empty()
+        && !trimmed.is_empty()
+        && !is_unc_path(trimmed)
+        && !trimmed.to_ascii_lowercase().starts_with("shell:")
+        && !trimmed.contains(',')
+        && !trimmed.contains('"')
+}
+
+fn system_explorer_exe() -> PathBuf {
+    if let Some(windir) = std::env::var_os("WINDIR") {
+        let p = PathBuf::from(windir).join("explorer.exe");
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from(r"C:\Windows\explorer.exe")
+}
+
+/// 通过绝对路径直接启动 `explorer.exe` 打开本地目录，绕开无消息泵 STA 线程调用
+/// `ShellExecuteW` 时可能发生的 COM/DDE 阻塞与线程永久泄漏。
+fn open_local_dir_via_explorer(path: &str) -> Result<(), String> {
+    let normalized = normalize_dir_for_explorer(path);
+    let explorer = system_explorer_exe();
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    Command::new(&explorer)
+        .arg(&normalized)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法启动资源管理器（{}）：{}", explorer.display(), e))
+}
+
+fn is_shell_cancelled_error(err: &windows::core::Error) -> bool {
+    let code = err.code().0 as u32;
+    code == 0x8007_04C7 || code == 1223
+}
+
 fn shell_execute_verb(target: &str, args: &str, verb_str: &'static str) {
     let target_owned = target.to_string();
     let args_owned = args.to_string();
@@ -355,28 +406,57 @@ fn shell_execute_verb(target: &str, args: &str, verb_str: &'static str) {
                 .unwrap_or_else(|| vec![0])
         };
 
-        unsafe {
-            let _ = ShellExecuteW(
-                HWND::default(),
-                PCWSTR(verb.as_ptr()),
-                PCWSTR(file.as_ptr()),
-                if args_owned.is_empty() {
-                    PCWSTR::null()
-                } else {
-                    PCWSTR(params.as_ptr())
-                },
-                if dir.len() > 1 {
-                    PCWSTR(dir.as_ptr())
-                } else {
-                    PCWSTR::null()
-                },
-                SW_SHOWNORMAL,
-            );
+        let mut fmask = SEE_MASK_UNICODE | SEE_MASK_NOASYNC;
+        if verb_str != "runas" {
+            fmask |= SEE_MASK_FLAG_NO_UI;
+        }
+
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: fmask,
+            hwnd: HWND::default(),
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: if args_owned.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(params.as_ptr())
+            },
+            lpDirectory: if dir.len() > 1 {
+                PCWSTR(dir.as_ptr())
+            } else {
+                PCWSTR::null()
+            },
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+
+        let res = unsafe { ShellExecuteExW(&mut sei) };
+        if let Err(err) = res {
+            if !(verb_str == "runas" && is_shell_cancelled_error(&err)) {
+                info_dialog(
+                    HWND::default(),
+                    "打开失败",
+                    &format!("无法打开目标：\n{}\n\n{}", target_owned, err.message()),
+                );
+            }
         }
     });
 }
 
 pub fn shell_open(target: &str, args: &str) {
+    let trimmed = target.trim().trim_matches('"');
+    if !trimmed.is_empty() && should_open_dir_via_explorer(trimmed, args, Path::new(trimmed).is_dir())
+    {
+        if let Err(err) = open_local_dir_via_explorer(trimmed) {
+            info_dialog(
+                HWND::default(),
+                "打开文件夹失败",
+                &format!("无法打开文件夹：\n{}\n\n{}", trimmed, err),
+            );
+        }
+        return;
+    }
     shell_execute_verb(target, args, "open");
 }
 
@@ -431,16 +511,17 @@ pub fn open_in_explorer_select(target: &str) {
             } else if let Some(parent) = Path::new(&target_owned).parent() {
                 if parent.is_dir() {
                     let p_str = parent.to_string_lossy();
-                    let pv = to_wide("open");
-                    let pf = to_wide(&p_str);
-                    let _ = ShellExecuteW(
-                        HWND::default(),
-                        PCWSTR(pv.as_ptr()),
-                        PCWSTR(pf.as_ptr()),
-                        PCWSTR::null(),
-                        PCWSTR::null(),
-                        SW_SHOWNORMAL,
-                    );
+                    if should_open_dir_via_explorer(&p_str, "", true) {
+                        if let Err(err) = open_local_dir_via_explorer(&p_str) {
+                            info_dialog(
+                                HWND::default(),
+                                "打开文件夹失败",
+                                &format!("无法打开文件夹：\n{}\n\n{}", p_str, err),
+                            );
+                        }
+                    } else {
+                        shell_execute_verb(&p_str, "", "open");
+                    }
                 }
             }
         }
@@ -1172,6 +1253,50 @@ start "SampleApp" "C:\Users\demo\AppData\Local\Programs\SampleApp\SampleApp.exe"
         assert!(is_generic_shared_dir(r"c:\windows"));
         assert!(is_generic_shared_dir(r"c:\program files"));
         assert!(!is_generic_shared_dir(r"c:\program files\pdfgear"));
+    }
+
+    #[test]
+    fn should_open_dir_via_explorer_filters_special_paths() {
+        assert!(should_open_dir_via_explorer(
+            r"C:\Users\demo\Desktop\项目",
+            "",
+            true
+        ));
+        assert!(!should_open_dir_via_explorer(
+            r"C:\Users\demo\Desktop\note.txt",
+            "",
+            false
+        ));
+        assert!(!should_open_dir_via_explorer(
+            r"C:\Users\demo\Desktop\项目",
+            "--arg",
+            true
+        ));
+        assert!(!should_open_dir_via_explorer(
+            r"\\server\share\dir",
+            "",
+            true
+        ));
+        assert!(!should_open_dir_via_explorer(
+            r"shell:AppsFolder\Demo!App",
+            "",
+            true
+        ));
+        assert!(!should_open_dir_via_explorer(r"D:\a,b", "", true));
+    }
+
+    #[test]
+    fn normalize_dir_for_explorer_keeps_drive_root_and_trims_trailing_slash() {
+        assert_eq!(normalize_dir_for_explorer(r"C:\"), r"C:\");
+        assert_eq!(normalize_dir_for_explorer("C:/"), r"C:\");
+        assert_eq!(
+            normalize_dir_for_explorer(r"D:\Work\SubDir\\\"),
+            r"D:\Work\SubDir"
+        );
+        assert_eq!(
+            normalize_dir_for_explorer(r#""D:/Work/My Dir/""#),
+            r"D:\Work\My Dir"
+        );
     }
 
     #[test]
