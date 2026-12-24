@@ -115,7 +115,7 @@ pub fn list_unassigned_desktop_entries_opts(
 ) -> Vec<ShortcutEntry> {
     let mut assigned = HashSet::new();
     for b in &cfg.boxes {
-        if b.mode == BoxMode::DesktopGroup {
+        if matches!(b.mode, BoxMode::DesktopGroup | BoxMode::Shortcuts) {
             for it in &b.items {
                 assigned.insert(normalize_path(&it.target));
             }
@@ -370,7 +370,7 @@ pub(crate) fn apply_organize_desktop_incremental(
 
     let mut already_placed: HashSet<String> = HashSet::new();
     for b in &cfg.boxes {
-        if b.mode == BoxMode::DesktopGroup {
+        if matches!(b.mode, BoxMode::DesktopGroup | BoxMode::Shortcuts) {
             for it in &b.items {
                 already_placed.insert(normalize_path(&it.target));
             }
@@ -772,6 +772,56 @@ mod tests {
         let org_apps2 = cfg.boxes.iter().find(|b| b.id == "org-apps").unwrap();
         let names2: Vec<&str> = org_apps2.items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names2, vec!["ZApp", "AApp", "BrandNew"]);
+    }
+
+    #[test]
+    fn shortcuts_box_entries_count_as_assigned_during_organize() {
+        let mut cfg = AppConfig {
+            boxes: vec![DesktopBoxConfig {
+                id: "box-short".to_string(),
+                title: "小工具".to_string(),
+                mode: BoxMode::Shortcuts,
+                view_mode: ViewMode::Grid,
+                accent: BoxAccent::Violet,
+                folder_path: None,
+                extra_items: Vec::new(),
+                items: vec![ShortcutEntry {
+                    name: "Tool".to_string(),
+                    target: r"C:\Users\demo\Desktop\Tool.lnk".to_string(),
+                }],
+                x: 24,
+                y: 24,
+                width: 240,
+                height: 200,
+                collapsed: false,
+                icon_size: 36.0,
+                opacity: 40,
+                sort_by: SortBy::Manual,
+                sort_ascending: true,
+                folders_first: true,
+                manual_order: Vec::new(),
+                show_type_badge: false,
+                show_item_count: false,
+                show_extensions: false,
+                show_dot_files: false,
+            }],
+            ..AppConfig::default()
+        };
+        let entries = vec![
+            ShortcutEntry {
+                name: "Tool".to_string(),
+                target: r"C:\Users\demo\Desktop\Tool.lnk".to_string(),
+            },
+            ShortcutEntry {
+                name: "Other".to_string(),
+                target: r"C:\Users\demo\Desktop\Other.lnk".to_string(),
+            },
+        ];
+        let report = apply_organize_desktop_incremental(&mut cfg, entries, 1536, 960).unwrap();
+        assert_eq!(report.apps, 1);
+        let org_apps = cfg.boxes.iter().find(|b| b.id == "org-apps").unwrap();
+        let names: Vec<&str> = org_apps.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["Other"]);
     }
 
     #[test]

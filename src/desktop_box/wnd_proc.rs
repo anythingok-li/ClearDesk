@@ -719,7 +719,7 @@ pub unsafe extern "system" fn box_wnd_proc(
                             run_inline_text_edit(hwnd, screen_rect, &cur_title, -1, false, 13, true)
                         {
                             let trimmed = new_title.trim().to_string();
-                            if !trimmed.is_empty() {
+                            if trimmed != cur_title {
                                 crate::mutate_box(&box_id, |bcfg| {
                                     bcfg.title = trimmed;
                                 });

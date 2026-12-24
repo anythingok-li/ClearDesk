@@ -13,7 +13,7 @@ use crate::shell_ops::{
     show_native_shell_context_menu, show_native_shell_context_menu_many,
 };
 use crate::ui::menu::{append_layout_memory_submenu, PopupMenuBuilder};
-use crate::ui::text_input::{prompt_text_dialog, run_inline_text_edit};
+use crate::ui::text_input::{prompt_text_dialog_allow_empty, run_inline_text_edit};
 use crate::util::{display_name_from_path, normalize_path};
 use crate::win32::{
     confirm_dialog, open_in_explorer_select, pick_file_dialog, pick_folder_dialog, shell_open,
@@ -777,11 +777,16 @@ pub fn run_box_context_menu(box_hwnd: HWND, snap: BoxContextMenuSnapshot) {
             let edited = if let Some(rect) = inline_rect {
                 run_inline_text_edit(box_hwnd, rect, &snap.box_title, -1, false, 13, true)
             } else {
-                prompt_text_dialog(box_hwnd, "重命名格子", "请输入新的格子名称：", &snap.box_title)
+                prompt_text_dialog_allow_empty(
+                    box_hwnd,
+                    "重命名格子",
+                    "请输入新的格子名称（可留空）：",
+                    &snap.box_title,
+                )
             };
             if let Some(new_title) = edited {
                 let trimmed = new_title.trim().to_string();
-                if !trimmed.is_empty() {
+                if trimmed != snap.box_title {
                     crate::mutate_box(&box_id, |bcfg| {
                         bcfg.title = trimmed;
                     });

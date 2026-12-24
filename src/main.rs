@@ -100,7 +100,7 @@ use crate::shell_ops::clear_clipboard;
 use crate::tracker::WindowTracker;
 use crate::tray::{register_taskbar_created_msg, show_tray_menu, TrayAction, TrayIcon};
 use crate::ui::overlay::LazyOverlayWindow;
-use crate::ui::text_input::prompt_text_dialog;
+use crate::ui::text_input::prompt_text_dialog_allow_empty;
 use crate::util::{
     display_name_for_entry, display_name_from_path, is_ignored_desktop_file, normalize_path,
 };
@@ -2562,10 +2562,10 @@ fn create_new_desktop_group_interactive(owner: HWND) {
         return;
     }
     let default_name = format!("自定义分组 {}", count + 1);
-    let Some(title) = prompt_text_dialog(
+    let Some(title) = prompt_text_dialog_allow_empty(
         owner,
         "新建桌面分组格子",
-        "请输入新分组名称（可将其他格子里的程序/文档自由拖进来）：",
+        "请输入新分组名称（可留空，可将其他格子里的程序/文档自由拖进来）：",
         &default_name,
     ) else {
         return;
@@ -2597,7 +2597,7 @@ fn create_new_desktop_group_interactive(owner: HWND) {
             collapsed: false,
             icon_size: 36.0,
             opacity: inherit_opacity,
-            sort_by: SortBy::Name,
+            sort_by: SortBy::Manual,
             sort_ascending: true,
             folders_first: true,
             manual_order: Vec::new(),

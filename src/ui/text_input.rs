@@ -145,8 +145,18 @@ struct InputDialogState {
     edit_hwnd: HWND,
     dlg_bg_brush: HBRUSH,
     edit_bg_brush: HBRUSH,
+    allow_empty: bool,
     result: Option<String>,
     done: bool,
+}
+
+fn dialog_submit_result(raw: &str, allow_empty: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if allow_empty || !trimmed.is_empty() {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
 }
 
 thread_local! {
@@ -158,6 +168,25 @@ pub fn prompt_text_dialog(
     title: &str,
     prompt: &str,
     default_value: &str,
+) -> Option<String> {
+    prompt_text_dialog_inner(owner, title, prompt, default_value, false)
+}
+
+pub fn prompt_text_dialog_allow_empty(
+    owner: HWND,
+    title: &str,
+    prompt: &str,
+    default_value: &str,
+) -> Option<String> {
+    prompt_text_dialog_inner(owner, title, prompt, default_value, true)
+}
+
+fn prompt_text_dialog_inner(
+    owner: HWND,
+    title: &str,
+    prompt: &str,
+    default_value: &str,
+    allow_empty: bool,
 ) -> Option<String> {
     // 防止模态弹窗嵌套重入破坏线程局部状态
     if INPUT_STATE.with(|s| s.borrow().is_some()) {
@@ -328,6 +357,7 @@ pub fn prompt_text_dialog(
                 edit_hwnd: edit,
                 dlg_bg_brush: HBRUSH(dlg_brush_guard.raw()),
                 edit_bg_brush: HBRUSH(edit_brush_guard.raw()),
+                allow_empty,
                 result: None,
                 done: false,
             });
@@ -445,13 +475,11 @@ unsafe extern "system" fn input_dlg_proc(
                         .and_then(|g| g.as_ref().map(|st| st.edit_hwnd))
                 });
                 if let Some(edit_hwnd) = edit_opt {
-                    let text = get_window_title(edit_hwnd).trim().to_string();
+                    let text = get_window_title(edit_hwnd);
                     INPUT_STATE.with(|s| {
                         if let Ok(mut g) = s.try_borrow_mut() {
                             if let Some(st) = g.as_mut() {
-                                if !text.is_empty() {
-                                    st.result = Some(text);
-                                }
+                                st.result = dialog_submit_result(&text, st.allow_empty);
                                 st.done = true;
                             }
                         }
@@ -982,6 +1010,16 @@ mod tests {
         assert_eq!(inline_rename_selection_utf16_end("中文.docx", false), 2);
         assert_eq!(inline_rename_selection_utf16_end(".gitignore", false), -1);
         assert_eq!(inline_rename_selection_utf16_end("v1.2", true), -1);
+    }
+
+    #[test]
+    fn dialog_submit_result_respects_allow_empty_flag() {
+        assert_eq!(dialog_submit_result("   ", false), None);
+        assert_eq!(dialog_submit_result("", false), None);
+        assert_eq!(dialog_submit_result("  AI  ", false), Some("AI".to_string()));
+        assert_eq!(dialog_submit_result("   ", true), Some(String::new()));
+        assert_eq!(dialog_submit_result("", true), Some(String::new()));
+        assert_eq!(dialog_submit_result("  工具  ", true), Some("工具".to_string()));
     }
 
     #[test]

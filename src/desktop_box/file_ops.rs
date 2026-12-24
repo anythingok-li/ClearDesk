@@ -65,6 +65,38 @@ fn filter_confirmed_shortcut_removals(
         .collect()
 }
 
+/// 将已成功落入目标格子的项目从源 `Shortcuts` / `DesktopGroup` 格子移出；
+/// 按住 Ctrl（`copy_only == true`）时保留非回收站源条目以实现复制。
+fn apply_move_removals_to_boxes(
+    cfg: &mut AppConfig,
+    source_pairs: &[(String, String)],
+    committed_norms: &[String],
+    dest_box_id: &str,
+    copy_only: bool,
+) -> bool {
+    if source_pairs.is_empty() || committed_norms.is_empty() {
+        return false;
+    }
+    let pairs = filter_confirmed_shortcut_removals(source_pairs, committed_norms, dest_box_id);
+    let mut removed = false;
+    for (sid, norm) in pairs {
+        let is_rb = crate::config::is_recycle_bin_target(&norm);
+        if copy_only && !is_rb {
+            continue;
+        }
+        if let Some(bcfg) = cfg.boxes.iter_mut().find(|b| b.id == sid) {
+            if matches!(bcfg.mode, BoxMode::Shortcuts | BoxMode::DesktopGroup) {
+                let before = bcfg.items.len();
+                bcfg.items.retain(|it| normalize_path(&it.target) != norm);
+                if bcfg.items.len() != before {
+                    removed = true;
+                }
+            }
+        }
+    }
+    removed
+}
+
 pub fn run_new_item_popup_menu(owner: HWND, box_id: &str, target_dir: &str, screen_pt: POINT) {
     let templates = discover_new_item_templates();
     if templates.is_empty() {
@@ -452,31 +484,13 @@ pub fn handle_drop_into_box_at(
         };
 
         let remove_shortcuts_for = |cfg: &mut AppConfig, committed_norms: &[String]| -> bool {
-            if move_shortcut_sources.is_empty() || committed_norms.is_empty() {
-                return false;
-            }
-            let pairs = filter_confirmed_shortcut_removals(
+            apply_move_removals_to_boxes(
+                cfg,
                 &move_shortcut_sources,
                 committed_norms,
                 &target_id,
-            );
-            let mut removed = false;
-            for (sid, norm) in pairs {
-                let is_rb = crate::config::is_recycle_bin_target(&norm);
-                if copy_only && !is_rb {
-                    continue;
-                }
-                if let Some(bcfg) = cfg.boxes.iter_mut().find(|b| b.id == sid) {
-                    if bcfg.mode == BoxMode::Shortcuts {
-                        let before = bcfg.items.len();
-                        bcfg.items.retain(|it| normalize_path(&it.target) != norm);
-                        if bcfg.items.len() != before {
-                            removed = true;
-                        }
-                    }
-                }
-            }
-            removed
+                copy_only,
+            )
         };
 
         let remove_recycle_bin_from_other_boxes = |cfg: &mut AppConfig, keep_idx: usize| -> bool {
@@ -906,5 +920,87 @@ mod tests {
             removals,
             vec![("short-1".to_string(), normalize_path(r"D:\Docs\a.txt"))]
         );
+    }
+
+    #[test]
+    fn move_removals_handle_desktop_group_move_ctrl_copy_and_recycle_bin_uniqueness() {
+        use crate::config::{BoxAccent, DesktopBoxConfig, ViewMode, RECYCLE_BIN_TARGET};
+
+        let mk_box = |id: &str, mode: BoxMode, items: Vec<&str>| DesktopBoxConfig {
+            id: id.to_string(),
+            title: id.to_string(),
+            mode,
+            view_mode: ViewMode::Grid,
+            accent: BoxAccent::Blue,
+            folder_path: None,
+            extra_items: Vec::new(),
+            items: items
+                .into_iter()
+                .map(|t| ShortcutEntry {
+                    name: t.to_string(),
+                    target: t.to_string(),
+                })
+                .collect(),
+            x: 24,
+            y: 24,
+            width: 240,
+            height: 200,
+            collapsed: false,
+            icon_size: 36.0,
+            opacity: 40,
+            sort_by: SortBy::Name,
+            sort_ascending: true,
+            folders_first: true,
+            manual_order: Vec::new(),
+            show_type_badge: false,
+            show_item_count: false,
+            show_extensions: false,
+            show_dot_files: false,
+        };
+
+        let lnk = r"C:\Users\demo\Desktop\Tool.lnk";
+        let lnk_norm = normalize_path(lnk);
+        let rb_norm = normalize_path(RECYCLE_BIN_TARGET);
+
+        // 默认移动：DesktopGroup -> Shortcuts 应移除源 DesktopGroup 条目
+        let mut cfg = AppConfig {
+            boxes: vec![
+                mk_box("org-apps", BoxMode::DesktopGroup, vec![lnk, RECYCLE_BIN_TARGET]),
+                mk_box("box-short", BoxMode::Shortcuts, vec![lnk]),
+            ],
+            ..AppConfig::default()
+        };
+        let sources = vec![("org-apps".to_string(), lnk_norm.clone())];
+        assert!(apply_move_removals_to_boxes(
+            &mut cfg,
+            &sources,
+            std::slice::from_ref(&lnk_norm),
+            "box-short",
+            false
+        ));
+        assert_eq!(cfg.boxes[0].items.len(), 1);
+        assert_eq!(cfg.boxes[0].items[0].target, RECYCLE_BIN_TARGET);
+
+        // Ctrl 复制：保留非回收站源条目；但回收站仍强制全局唯一移除
+        let mut cfg_copy = AppConfig {
+            boxes: vec![
+                mk_box("org-apps", BoxMode::DesktopGroup, vec![lnk, RECYCLE_BIN_TARGET]),
+                mk_box("box-short", BoxMode::Shortcuts, vec![lnk, RECYCLE_BIN_TARGET]),
+            ],
+            ..AppConfig::default()
+        };
+        let sources_copy = vec![
+            ("org-apps".to_string(), lnk_norm.clone()),
+            ("org-apps".to_string(), rb_norm.clone()),
+        ];
+        assert!(apply_move_removals_to_boxes(
+            &mut cfg_copy,
+            &sources_copy,
+            &[lnk_norm, rb_norm],
+            "box-short",
+            true
+        ));
+        assert_eq!(cfg_copy.boxes[0].items.len(), 1);
+        assert_eq!(cfg_copy.boxes[0].items[0].target, lnk);
     }
 }
