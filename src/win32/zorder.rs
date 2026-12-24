@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetWindowPos,
@@ -44,8 +45,9 @@ pub fn is_window_topmost(hwnd: HWND) -> bool {
     unsafe { (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0 }
 }
 
-/// 判断当前前台是否为 Windows 开始菜单、搜索框或任务栏壳层浮层（用于让 Dock 暂让层级防遮挡）
-pub fn is_shell_popup_foreground() -> bool {
+/// 判断当前前台是否为 Windows 开始菜单、搜索框或托盘溢出等系统浮层（用于让 Dock 暂让层级防遮挡）。
+/// 特意排除 `Shell_TrayWnd` / `Shell_SecondaryTrayWnd`，以便唤出自动隐藏任务栏时 Dock 能同步浮现。
+pub fn is_shell_menu_or_search_foreground() -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() {
@@ -57,8 +59,6 @@ pub fn is_shell_popup_foreground() -> bool {
                 "Windows.UI.Core.CoreWindow",
                 "XamlExplorerHostIslandWindow_WASDK",
                 "XamlExplorerHostIslandWindow",
-                "Shell_TrayWnd",
-                "Shell_SecondaryTrayWnd",
                 "NotifyIconOverflowWindow",
                 "TopLevelWindowForOverflowXamlIsland",
             ],
@@ -642,6 +642,47 @@ pub fn is_desktop_foreground() -> bool {
     !foreground_desktop_host().0.is_null()
 }
 
+/// RAII 线程输入队列挂载守卫：离开作用域时自动解绑，跳过 0 或本线程自身，避免死锁与状态残留。
+pub struct AttachThreadInputGuard {
+    cur_tid: u32,
+    target_tid: u32,
+}
+
+impl AttachThreadInputGuard {
+    /// # Safety
+    /// 调用方须确保 `target_tid` 为有效窗口所属线程 ID，并在完成激活/焦点操作后尽快释放守卫。
+    pub unsafe fn attach(target_tid: u32) -> Option<Self> {
+        let cur_tid = GetCurrentThreadId();
+        if target_tid == 0 || target_tid == cur_tid {
+            return None;
+        }
+        if AttachThreadInput(cur_tid, target_tid, true).as_bool() {
+            Some(Self { cur_tid, target_tid })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for AttachThreadInputGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = AttachThreadInput(self.cur_tid, self.target_tid, false);
+        }
+    }
+}
+
+/// 纯逻辑：计算临时挂载输入队列所需的唯一目标线程 ID（过滤 0、当前线程及重复项）。
+pub fn compute_attach_thread_ids(cur_tid: u32, fg_tid: u32, target_tid: u32) -> Vec<u32> {
+    let mut out = Vec::with_capacity(2);
+    for tid in [fg_tid, target_tid] {
+        if tid != 0 && tid != cur_tid && !out.contains(&tid) {
+            out.push(tid);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,5 +779,15 @@ mod tests {
 
             assert_eq!(order, vec![anchor, w0, w1, w2]);
         }
+    }
+
+    #[test]
+    fn compute_attach_thread_ids_filters_zero_self_and_duplicates() {
+        assert_eq!(compute_attach_thread_ids(10, 0, 0), Vec::<u32>::new());
+        assert_eq!(compute_attach_thread_ids(10, 10, 10), Vec::<u32>::new());
+        assert_eq!(compute_attach_thread_ids(10, 20, 20), vec![20]);
+        assert_eq!(compute_attach_thread_ids(10, 20, 30), vec![20, 30]);
+        assert_eq!(compute_attach_thread_ids(10, 10, 30), vec![30]);
+        assert_eq!(compute_attach_thread_ids(10, 20, 0), vec![20]);
     }
 }

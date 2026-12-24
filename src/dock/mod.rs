@@ -29,8 +29,8 @@ use crate::tracker::RunningWindow;
 use crate::ui::overlay::LazyOverlayWindow;
 use crate::util::{display_name_from_path, normalize_path, reorder_vec_item};
 use crate::win32::{
-    configure_transparent_window, get_window_dpi, is_shell_popup_foreground, is_window_topmost,
-    lowest_visible_external_app_above_desktop_cached, place_window_at_z_anchor,
+    configure_transparent_window, get_window_dpi, is_shell_menu_or_search_foreground,
+    is_window_topmost, lowest_visible_external_app_above_desktop_cached, place_window_at_z_anchor,
     primary_monitor_and_dock_bottom, primary_monitor_taskbar_metrics, scale_f32, scale_i32,
     show_window_at_z_anchor, to_wide, unscale_i32,
 };
@@ -413,6 +413,11 @@ impl DockWindow {
         self.mouse_in || self.context_menu_open || self.drag.is_some()
     }
 
+    /// 自动隐藏任务栏当前是否已弹出（用于非全屏下同步浮现 Dock）
+    pub fn is_taskbar_popped(&self) -> bool {
+        self.taskbar_popped_now
+    }
+
     pub fn is_topmost_active(&self) -> bool {
         self.is_topmost_now
     }
@@ -549,10 +554,13 @@ impl DockWindow {
     fn should_be_topmost(
         always_on_top: bool,
         hover_or_interacting: bool,
+        taskbar_popped: bool,
         fullscreen_active: bool,
-        shell_popup_foreground: bool,
+        shell_menu_foreground: bool,
     ) -> bool {
-        (always_on_top || hover_or_interacting) && !fullscreen_active && !shell_popup_foreground
+        (always_on_top || hover_or_interacting || taskbar_popped)
+            && !fullscreen_active
+            && !shell_menu_foreground
     }
 
     fn apply_z_order(&mut self, cfg: &AppConfig, also_show: bool) {
@@ -563,15 +571,16 @@ impl DockWindow {
         // - 全屏应用（F11 / 视频 / 游戏全屏）期间 Dock 已彻底隐藏，绝不浮现；
         // - 开启 always_on_top 时：常驻 HWND_TOPMOST（仅全屏或系统开始菜单/搜索浮层打开时暂让）；
         // - 未开启 always_on_top 时：默认停在桌面层（外部应用正下方、桌面格子与时钟正上方），
-        //   当且仅当非全屏且鼠标主动移入 Dock（悬停/菜单/拖拽）时临时升至最顶层，离开后自动回落；
-        //   自动隐藏任务栏弹出（taskbar_popped_now）本身绝不触发 Dock 置顶，避免遮挡与卡顿。
-        let shell_popup = is_shell_popup_foreground();
+        //   当非全屏且鼠标移入 Dock（悬停/菜单/拖拽）或唤出自动隐藏任务栏时临时升至最顶层，
+        //   离开/任务栏收起后自动回落（开始菜单/搜索/托盘溢出浮层打开时依然让位）。
+        let shell_menu = is_shell_menu_or_search_foreground();
         let hover_or_interacting = self.is_elevated_for_interaction();
         let want_top = Self::should_be_topmost(
             cfg.dock.always_on_top,
             hover_or_interacting,
+            self.taskbar_popped_now,
             self.fullscreen_active,
-            shell_popup,
+            shell_menu,
         );
         if want_top {
             if also_show {
@@ -1331,10 +1340,8 @@ impl DockWindow {
         let (rc_mon, work_bottom, safe_bottom, popped) = primary_monitor_taskbar_metrics();
         if popped != self.taskbar_popped_now {
             self.taskbar_popped_now = popped;
-            // 仅在开启「总是置顶」时刷新置顶避让，未开启置顶绝不因任务栏浮现而抢占前景应用
-            if cfg.dock.always_on_top {
-                self.update_z_order(cfg);
-            }
+            // 唤出/收起自动隐藏任务栏时同步更新 Dock 置顶态（全屏与开始菜单/搜索浮层仍避让）
+            self.update_z_order(cfg);
         }
         if self.is_dragging_panel() {
             return;
@@ -1372,6 +1379,7 @@ impl DockWindow {
             self.target_y = new_target_y;
             if !cfg.dock.always_on_top
                 && !self.is_elevated_for_interaction()
+                && !self.taskbar_popped_now
                 && lowest_visible_external_app_above_desktop_cached(std::process::id()).is_some()
             {
                 // 未开启「总是置顶」且当前桌面上方有外部应用覆盖时，直接静默同步位置而不空跑 60fps 动画
@@ -1430,9 +1438,7 @@ impl DockWindow {
             let (rc_mon, work_bottom, safe_bottom, popped) = primary_monitor_taskbar_metrics();
             if popped != self.taskbar_popped_now {
                 self.taskbar_popped_now = popped;
-                if cfg.dock.always_on_top {
-                    self.update_z_order(cfg);
-                }
+                self.update_z_order(cfg);
             }
             let gap_px = scale_i32(cfg.dock.bottom_gap, self.dpi);
             let (_, target_y) = compute_dock_origin(
@@ -1610,17 +1616,21 @@ mod tests {
 
     #[test]
     fn dock_topmost_obeys_hover_always_on_top_and_fullscreen() {
-        // 未开启「总是置顶」且未悬停：绝不置顶（任务栏浮现也不参与判断）
-        assert!(!DockWindow::should_be_topmost(false, false, false, false));
-        assert!(!DockWindow::should_be_topmost(false, false, true, false));
-        assert!(!DockWindow::should_be_topmost(false, false, false, true));
+        // 未开启「总是置顶」且未悬停、任务栏未弹出：绝不置顶
+        assert!(!DockWindow::should_be_topmost(false, false, false, false, false));
+        assert!(!DockWindow::should_be_topmost(false, false, false, true, false));
+        assert!(!DockWindow::should_be_topmost(false, false, false, false, true));
+        // 唤出自动隐藏任务栏（非全屏、非开始菜单/搜索浮层）：同步浮现 Dock；全屏或菜单浮层仍避让
+        assert!(DockWindow::should_be_topmost(false, false, true, false, false));
+        assert!(!DockWindow::should_be_topmost(false, false, true, true, false));
+        assert!(!DockWindow::should_be_topmost(false, false, true, false, true));
         // 未开启「总是置顶」但非全屏悬停在 Dock 上：临时置顶；全屏或系统菜单浮层时必须避让
-        assert!(DockWindow::should_be_topmost(false, true, false, false));
-        assert!(!DockWindow::should_be_topmost(false, true, true, false));
-        assert!(!DockWindow::should_be_topmost(false, true, false, true));
+        assert!(DockWindow::should_be_topmost(false, true, false, false, false));
+        assert!(!DockWindow::should_be_topmost(false, true, false, true, false));
+        assert!(!DockWindow::should_be_topmost(false, true, false, false, true));
         // 开启「总是置顶」时仅在非全屏且非系统菜单浮层时置顶
-        assert!(DockWindow::should_be_topmost(true, false, false, false));
-        assert!(!DockWindow::should_be_topmost(true, false, true, false));
-        assert!(!DockWindow::should_be_topmost(true, false, false, true));
+        assert!(DockWindow::should_be_topmost(true, false, false, false, false));
+        assert!(!DockWindow::should_be_topmost(true, false, false, true, false));
+        assert!(!DockWindow::should_be_topmost(true, false, false, false, true));
     }
 }

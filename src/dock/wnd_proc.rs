@@ -63,6 +63,7 @@ pub unsafe extern "system" fn dock_wnd_proc(
             let allow_topmost = crate::with_app_mut(|app| {
                 app.config.dock.always_on_top
                     || app.dock.is_elevated_for_interaction()
+                    || app.dock.is_taskbar_popped()
                     || app.dock.is_topmost_active()
             })
             .unwrap_or(false);

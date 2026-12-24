@@ -1,19 +1,22 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::Duration;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowW, GetAncestor,
     GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindowAsync,
-    SwitchToThisWindow, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos,
+    ShowWindowAsync, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT,
-    GA_ROOTOWNER, GWL_EXSTYLE, GW_OWNER, SW_MINIMIZE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GA_ROOTOWNER, GWL_EXSTYLE, GW_OWNER, HWND_TOP, SET_WINDOW_POS_FLAGS, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use crate::app_msg::{
@@ -21,8 +24,9 @@ use crate::app_msg::{
 };
 use crate::util::normalize_path;
 use crate::win32::{
-    effective_foreground_app_window, get_process_exe_path_cached, get_window_class,
-    get_window_title, get_window_uwp_identity, is_desktop_foreground, to_wide,
+    compute_attach_thread_ids, effective_foreground_app_window, get_process_exe_path_cached,
+    get_window_class, get_window_title, get_window_uwp_identity, is_desktop_foreground, to_wide,
+    AttachThreadInputGuard,
 };
 use crate::win32_raii::catch_ffi;
 
@@ -440,21 +444,78 @@ pub fn toggle_or_focus_windows(windows: &[RunningWindow]) -> bool {
     }
 }
 
+/// 纯逻辑：根据窗口还原状态决定 `SetWindowPos` 标志。
+/// 仍处于最小化态时返回 `None`，避免提前发 `SWP_SHOWWINDOW` 干扰异步还原并触发任务栏闪烁；
+/// 刚脱离最小化态时省略 `SWP_SHOWWINDOW`，仅做 Z-Order 提升。
+fn restore_swp_flags(still_iconic: bool, was_iconic: bool) -> Option<SET_WINDOW_POS_FLAGS> {
+    if still_iconic {
+        None
+    } else if was_iconic {
+        Some(SWP_NOMOVE | SWP_NOSIZE)
+    } else {
+        Some(SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+    }
+}
+
+/// 分层激活目标应用窗口（保留 Dock 的 `WS_EX_NOACTIVATE`，不模拟按键）：
+/// 1. 仅当目标已最小化时调用 `ShowWindowAsync(SW_RESTORE)`，并短等（最多 150ms）其脱离最小化态，
+///    避免在仍处于最小化态时发起前台激活导致竞态或任务栏闪烁，也不影响已最大化窗口；
+/// 2. 脱离最小化后先走常规 `AllowSetForegroundWindow` + `SetForegroundWindow` + `BringWindowToTop`；
+/// 3. 若因系统前景锁（如 `WS_EX_NOACTIVATE` 或超大 `ForegroundLockTimeout`）被拦截，
+///    通过 RAII `AttachThreadInputGuard` 临时挂载当前前景线程与目标线程输入队列，
+///    执行 `SetWindowPos(HWND_TOP)`（刚还原时不附带 `SWP_SHOWWINDOW`）+ `BringWindowToTop` + `SetForegroundWindow`，
+///    离开作用域立即解绑。
 pub fn activate_window(hwnd: HWND) -> bool {
     unsafe {
         if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
             return false;
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid != 0 {
-            let _ = AllowSetForegroundWindow(pid);
+        let mut target_pid = 0u32;
+        let target_tid = GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+        if target_pid != 0 {
+            let _ = AllowSetForegroundWindow(target_pid);
         }
-        SwitchToThisWindow(hwnd, true);
-        if GetForegroundWindow() != hwnd {
+
+        let was_iconic = IsIconic(hwnd).as_bool();
+        if was_iconic {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            for _ in 0..15 {
+                if !IsWindow(hwnd).as_bool() {
+                    return false;
+                }
+                if !IsIconic(hwnd).as_bool() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let still_iconic = was_iconic && IsIconic(hwnd).as_bool();
+
+        if !still_iconic {
+            let _ = SetForegroundWindow(hwnd);
+            let _ = BringWindowToTop(hwnd);
+        }
+
+        if !still_iconic && GetForegroundWindow() != hwnd {
+            let fg = GetForegroundWindow();
+            let fg_tid = if !fg.0.is_null() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let cur_tid = GetCurrentThreadId();
+            let attach_tids = compute_attach_thread_ids(cur_tid, fg_tid, target_tid);
+            let _guards: Vec<AttachThreadInputGuard> = attach_tids
+                .into_iter()
+                .filter_map(|tid| AttachThreadInputGuard::attach(tid))
+                .collect();
+            if let Some(flags) = restore_swp_flags(still_iconic, was_iconic) {
+                let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, flags);
+            }
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
         }
+
         // 窗口仍存活时始终返回 true，避免因系统前台锁拒接 SetForegroundWindow 而误触发 fallback 新开实例
         true
     }
@@ -518,5 +579,22 @@ mod tests {
             Some(ToggleDecision::Activate(0))
         );
         assert_eq!(decide_toggle_action(&[], None, None), None);
+    }
+
+    #[test]
+    fn activate_window_returns_false_for_null_and_invalid_hwnd() {
+        assert!(!activate_window(HWND::default()));
+        assert!(!activate_window(HWND(0xDEAD_BEEFusize as *mut c_void)));
+    }
+
+    #[test]
+    fn restore_swp_flags_skips_show_while_iconic_or_just_restored() {
+        assert_eq!(restore_swp_flags(true, true), None);
+        assert_eq!(restore_swp_flags(true, false), None);
+        assert_eq!(restore_swp_flags(false, true), Some(SWP_NOMOVE | SWP_NOSIZE));
+        assert_eq!(
+            restore_swp_flags(false, false),
+            Some(SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+        );
     }
 }

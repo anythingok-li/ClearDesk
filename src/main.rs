@@ -770,13 +770,12 @@ impl AppRuntime {
         self.config_save.last_error.as_deref()
     }
 
-    /// 仅在自动隐藏任务栏 + 跟随任务栏模式 + Dock 可见 + 非全屏非锁屏时启用 180ms 巡检
+    /// 在自动隐藏任务栏 + Dock 可见 + 非全屏非锁屏时启用 180ms 巡检（覆盖 FixedBottom/Custom 智能唤出）
     pub fn sync_taskbar_poll_timer(&mut self) {
         let want = is_taskbar_auto_hide_enabled()
             && !self.session_paused
             && !self.fullscreen_paused
-            && self.dock.is_visible()
-            && self.config.dock.position_mode == DockPositionMode::FollowTaskbar;
+            && self.dock.is_visible();
         if want == self.taskbar_poll_active {
             return;
         }

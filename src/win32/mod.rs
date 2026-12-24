@@ -27,11 +27,11 @@ pub use system::{
     unique_dest_path,
 };
 pub use zorder::{
-    effective_foreground_app_window, inspect_desktop_layer_z_order, is_desktop_foreground,
-    is_shell_popup_foreground, is_window_raising, is_window_topmost,
-    lowest_visible_external_app_above_desktop_cached, place_window_at_z_anchor,
+    compute_attach_thread_ids, effective_foreground_app_window, inspect_desktop_layer_z_order,
+    is_desktop_foreground, is_shell_menu_or_search_foreground, is_window_raising,
+    is_window_topmost, lowest_visible_external_app_above_desktop_cached, place_window_at_z_anchor,
     place_window_in_desktop_layer_rect, place_windows_in_z_chain, show_window_at_z_anchor,
-    sink_window_to_bottom,
+    sink_window_to_bottom, AttachThreadInputGuard,
 };
 
 use std::ffi::{c_void, OsStr, OsString};

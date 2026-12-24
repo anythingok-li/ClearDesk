@@ -14,7 +14,6 @@ use windows::Win32::Graphics::Gdi::{
     OUT_DEFAULT_PRECIS, PS_SOLID,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::Ime::{
@@ -41,7 +40,7 @@ use crate::app_msg::TIMER_INLINE_EDIT_WATCH;
 
 use crate::win32::{
     get_window_class, get_window_dpi, get_window_title, is_desktop_foreground,
-    primary_monitor_and_dock_bottom, scale_i32, to_wide,
+    primary_monitor_and_dock_bottom, scale_i32, to_wide, AttachThreadInputGuard,
 };
 use crate::win32_raii::{catch_wndproc, register_window_class, OwnedGdiObj, OwnedHwnd};
 
@@ -565,33 +564,6 @@ pub fn inline_rename_selection_utf16_end(file_name: &str, is_dir: bool) -> isize
 /// 临时同步输入队列来激活内联重命名框，避免打断其他正在使用的应用窗口。
 fn should_attach_for_inline_edit(fg_is_null: bool, fg_is_self: bool, fg_is_desktop: bool) -> bool {
     fg_is_null || fg_is_self || fg_is_desktop
-}
-
-struct AttachThreadInputGuard {
-    cur_tid: u32,
-    target_tid: u32,
-}
-
-impl AttachThreadInputGuard {
-    unsafe fn attach(target_tid: u32) -> Option<Self> {
-        let cur_tid = GetCurrentThreadId();
-        if target_tid == 0 || target_tid == cur_tid {
-            return None;
-        }
-        if AttachThreadInput(cur_tid, target_tid, true).as_bool() {
-            Some(Self { cur_tid, target_tid })
-        } else {
-            None
-        }
-    }
-}
-
-impl Drop for AttachThreadInputGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = AttachThreadInput(self.cur_tid, self.target_tid, false);
-        }
-    }
 }
 
 /// 显示内联重命名浮层并确保真实键盘焦点落到子 EDIT 控件上：
